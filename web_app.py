@@ -2336,7 +2336,7 @@ def telegram_webhook():
             "🤖 <b>AutoBI Studio Bot Commands</b>\n\n"
             "• <b>Send any Excel/CSV file</b> → instant KPIs, CFO audit &amp; Power BI dashboard\n"
             "• <code>/start</code> — Open the AutoBI Telegram Mini App\n"
-            "• <code>/demo sales|finance|crm|uzum</code> — Run an instant sample analysis\n"
+            "• <code>/demo sales|finance|crm|inventory</code> — Run an instant sample analysis\n"
             "• <code>/reports</code> — Open your encrypted Saved Reports"
         )
         markup = {"inline_keyboard": [[{"text": "🚀 Launch Mini App", "web_app": {"url": webapp_base}}]]}
