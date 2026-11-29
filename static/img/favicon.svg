@@ -1,19 +1,29 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
   <defs>
-    <linearGradient id="autobi-bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#6366f1"/>
-      <stop offset="52%" stop-color="#2563eb"/>
-      <stop offset="100%" stop-color="#06b6d4"/>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#eff6ff"/>
     </linearGradient>
-    <linearGradient id="autobi-spark" x1="14" y1="14" x2="26" y2="26" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#a7f3d0"/>
-      <stop offset="100%" stop-color="#10b981"/>
+    <linearGradient id="inf" x1="8" y1="20" x2="54" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b3559"/>
+      <stop offset="52%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#00a6f4"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="34" y1="45" x2="56" y2="22" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#d97706"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
     </linearGradient>
   </defs>
-  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#autobi-bg)"/>
-  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="14.25" stroke="#ffffff" stroke-opacity="0.22" stroke-width="1.5"/>
-  <path d="M19.5 13.5L21.3 18.2L26 20L21.3 21.8L19.5 26.5L17.7 21.8L13 20L17.7 18.2Z" fill="url(#autobi-spark)"/>
-  <rect x="15" y="34" width="9" height="16" rx="3" fill="#e0f2fe"/>
-  <rect x="27.5" y="25" width="9" height="25" rx="3" fill="#ffffff" fill-opacity="0.96"/>
-  <rect x="40" y="15" width="9" height="35" rx="3" fill="#ffffff"/>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#bg)"/>
+  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="13.25" stroke="#0ea5e9" stroke-opacity="0.45" stroke-width="1.5"/>
+  <path d="M18.5 22.5 C12.5 22.5 9 27 9 32.5 C9 38 12.5 42.5 18.5 42.5 C24.5 42.5 28 36 31.5 31.5 C35 27 38.5 22 44.5 22 C49.5 22 52.5 25.5 53 29.5" stroke="url(#inf)" stroke-width="5.2" stroke-linecap="round"/>
+  <path d="M31.5 34 C34.5 38.5 38.5 42 44.5 42 C48.5 42 51.5 40 53 37" stroke="#0b3559" stroke-width="4.2" stroke-linecap="round"/>
+  <ellipse cx="18.5" cy="29.5" rx="4.2" ry="1.6" fill="#00a6f4"/>
+  <path d="M14.3 31.2 C14.3 32.2 22.7 32.2 22.7 31.2 L22.7 33.1 C22.7 34.1 14.3 34.1 14.3 33.1 Z" fill="#0b3559"/>
+  <path d="M14.3 34.5 C14.3 35.5 22.7 35.5 22.7 34.5 L22.7 36.4 C22.7 37.4 14.3 37.4 14.3 36.4 Z" fill="#0b3559"/>
+  <rect x="37.5" y="33.5" width="2.8" height="4.5" rx="0.7" fill="#0b3559"/>
+  <rect x="41.3" y="30.5" width="2.8" height="7.5" rx="0.7" fill="#0284c7"/>
+  <rect x="45.1" y="27.2" width="2.8" height="10.8" rx="0.7" fill="#00a6f4"/>
+  <path d="M35.5 44 C43 45.5 50 41 53.5 29.5" stroke="url(#gold)" stroke-width="3.6" stroke-linecap="round"/>
+  <path d="M49.5 31 L54.6 25.2 L57.5 32.2 Z" fill="url(#gold)"/>
 </svg>

@@ -62,7 +62,8 @@ def test_index_route():
     assert b"/privacy" in res.data
     assert b"/terms" in res.data
     assert b"support@autobi.uz" in res.data
-    assert b"autobi-icon.svg" in res.data
+    assert b"icon-192.png" in res.data
+    assert b"autobi-emblem.png" in res.data
     assert b"favicon.svg" in res.data
     assert b"i18n.js" in res.data
     assert b"lang-switcher" in res.data
@@ -117,6 +118,8 @@ def test_brand_assets():
         ("/static/img/autobi-logo.svg", "image/svg+xml"),
         ("/static/img/favicon.svg", "image/svg+xml"),
         ("/static/img/favicon-32x32.png", "image/png"),
+        ("/static/img/icon-192.png", "image/png"),
+        ("/static/img/autobi-emblem.png", "image/png"),
         ("/static/site.webmanifest", "application/"),
         ("/static/js/i18n.js", "javascript"),
         ("/static/js/theme.js", "javascript"),
