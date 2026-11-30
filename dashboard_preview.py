@@ -244,13 +244,61 @@ def generate_html_dashboard(
         const chartData = {charts_json};
         const palette = ['#6366f1', '#06b6d4', '#10b981', '#f59e0b', '#ec4899', '#8b5cf6', '#3b82f6', '#14b8a6'];
 
+        function renderOfflineGeoMap(container, cfg) {{
+            const points = Array.isArray(cfg.points) ? cfg.points : [];
+            if (!points.length) {{
+                container.innerHTML = '<div style="display:flex;align-items:center;justify-content:center;height:100%;color:#94a3b8;font-size:13px;">No mappable geographic points found.</div>';
+                return;
+            }}
+            const scope = cfg.scope || 'world';
+            const bounds = scope === 'uzbekistan'
+                ? {{ minLon: 55.8, maxLon: 73.5, minLat: 37.0, maxLat: 45.8 }}
+                : {{ minLon: -165, maxLon: 175, minLat: -55, maxLat: 74 }};
+            const W = 560, H = 300, pad = 28;
+            const projX = (lon) => pad + ((lon - bounds.minLon) / Math.max(bounds.maxLon - bounds.minLon, 1)) * (W - pad * 2);
+            const projY = (lat) => (H - pad) - ((lat - bounds.minLat) / Math.max(bounds.maxLat - bounds.minLat, 1)) * (H - pad * 2);
+            const maxVal = Math.max(...points.map(p => Math.abs(Number(p.value) || 0)), 1);
+            let gridLines = '';
+            for (let i = 1; i < 5; i++) {{
+                const gx = (W / 5) * i, gy = (H / 5) * i;
+                gridLines += `<line x1="${{gx}}" y1="0" x2="${{gx}}" y2="${{H}}" stroke="rgba(148,163,184,0.12)" stroke-dasharray="3,4"/>`;
+                gridLines += `<line x1="0" y1="${{gy}}" x2="${{W}}" y2="${{gy}}" stroke="rgba(148,163,184,0.12)" stroke-dasharray="3,4"/>`;
+            }}
+            const uzOutline = scope === 'uzbekistan'
+                ? `<path d="M 48,58 L 138,44 L 222,74 L 315,108 L 418,120 L 492,144 L 520,162 L 478,195 L 408,210 L 348,256 L 265,244 L 195,198 L 112,158 L 54,128 Z" fill="rgba(99,102,241,0.10)" stroke="rgba(99,102,241,0.45)" stroke-width="1.5"/>`
+                : `<rect x="16" y="16" width="${{W - 32}}" height="${{H - 32}}" rx="12" fill="rgba(99,102,241,0.06)" stroke="rgba(148,163,184,0.2)" stroke-width="1"/>`;
+            let circles = '';
+            points.forEach((p, idx) => {{
+                const cx = projX(Number(p.lon));
+                const cy = projY(Number(p.lat));
+                const ratio = Math.sqrt(Math.abs(Number(p.value) || 0) / maxVal);
+                const r = 6 + ratio * 18;
+                const fill = palette[idx % palette.length];
+                const label = String(p.name || '').replace(/</g, '&lt;');
+                const valFmt = Number(p.value || 0).toLocaleString();
+                circles += `<g><circle cx="${{cx.toFixed(1)}}" cy="${{cy.toFixed(1)}}" r="${{r.toFixed(1)}}" fill="${{fill}}" fill-opacity="0.65" stroke="${{fill}}" stroke-width="1.8"><title>${{label}}: ${{valFmt}} (${{p.share_pct || 0}}%)</title></circle><text x="${{cx.toFixed(1)}}" y="${{(cy - r - 4).toFixed(1)}}" text-anchor="middle" fill="#e2e8f0" font-size="10" font-weight="600">${{label}}</text></g>`;
+            }});
+            container.innerHTML = `<svg viewBox="0 0 ${{W}} ${{H}}" style="width:100%;height:100%;display:block;">${{gridLines}}${{uzOutline}}${{circles}}</svg>`;
+        }}
+
         function mountPreviewChart(titleId, canvasId, cfg, defaultType) {{
             if (!cfg) return;
             const cType = cfg.type || defaultType;
+            document.getElementById(titleId).textContent = cfg.title || 'Analysis';
+            const canvasEl = document.getElementById(canvasId);
+            if (cType === 'map') {{
+                const wrap = canvasEl.parentElement;
+                canvasEl.style.display = 'none';
+                const mapDiv = document.createElement('div');
+                mapDiv.style.width = '100%';
+                mapDiv.style.height = '100%';
+                wrap.appendChild(mapDiv);
+                renderOfflineGeoMap(mapDiv, cfg);
+                return;
+            }}
             const isDoughnut = cType === 'doughnut';
             const isLine = cType === 'line';
-            document.getElementById(titleId).textContent = cfg.title || 'Analysis';
-            const ctx = document.getElementById(canvasId).getContext('2d');
+            const ctx = canvasEl.getContext('2d');
             new Chart(ctx, {{
                 type: cType,
                 data: {{

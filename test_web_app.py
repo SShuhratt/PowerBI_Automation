@@ -1413,6 +1413,199 @@ def test_telegram_webapp_and_interactive_bot():
     print("[PASS] test_telegram_webapp_and_interactive_bot (Telegram Mini App initData HMAC, /tg-app & interactive webhook)")
 
 
+def test_data_prep_workbench_and_m_compiler():
+    """Verify Stage A: merged-cell Excel repair, Data Health profile, fuzzy entity merge, dedup, and Power Query M compiler."""
+    import openpyxl
+
+    client = app.test_client()
+
+    # Build a messy Excel workbook with merged cells, duplicate rows, nulls, and multilingual city spellings
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "RegionalSales"
+    ws.append(["Region", "City", "Revenue", "Order Date"])
+    ws.append(["Central", "Тошкент", 1500, "2026-01-10"])
+    ws.append([None, "Toshkent", 2200, "15.01.2026"])
+    ws.append([None, "Tashkent", None, "2026-01-20"])
+    ws.append(["Central", "Тошкент", 1500, "2026-01-10"])  # exact duplicate
+    ws.append(["West", "Самарканд", 1800, "2026-01-22"])
+    ws.merge_cells("A2:A4")
+
+    xlsx_buf = io.BytesIO()
+    wb.save(xlsx_buf)
+    xlsx_buf.seek(0)
+
+    up_res = client.post(
+        "/api/upload",
+        data={"file": (xlsx_buf, "messy_merged.xlsx")},
+        content_type="multipart/form-data",
+        headers=AUTH_HEADERS,
+    )
+    assert up_res.status_code == 200
+    up_json = up_res.get_json()
+    assert up_json["success"] is True
+    assert up_json["audit_log"].get("merged_cells_repaired", 0) >= 2
+    assert "prep_profile" in up_json
+    prof = up_json["prep_profile"]
+    assert prof["duplicate_row_count"] >= 1
+    assert prof["readiness_score"] <= 100
+    assert any(m["canonical"] == "Tashkent" for m in prof.get("suggested_merges", []))
+
+    sid = up_json["session_id"]
+
+    # Apply a Data Prep recipe: unify city variants, fill missing Revenue with median, deduplicate exact rows
+    recipe = {
+        "null_strategies": {"revenue": "fill_median"},
+        "text_normalize": {"city": {"trim": True, "case": "title"}},
+        "value_merges": {"city": {"Тошкент": "Tashkent", "Toshkent": "Tashkent", "Самарканд": "Samarkand"}},
+        "dedup": {"mode": "exact_rows"},
+    }
+    prep_res = client.post(f"/api/session/{sid}/prep", json={"recipe": recipe}, headers=AUTH_HEADERS)
+    assert prep_res.status_code == 200
+    prep_json = prep_res.get_json()
+    assert prep_json["success"] is True
+    assert prep_json["prep_profile"]["duplicate_row_count"] == 0
+    assert prep_json["prep_summary"]["after_readiness_score"] >= prep_json["prep_summary"]["before_readiness_score"]
+
+    # Verify compiled Power Query M includes ReplaceValue and Distinct steps
+    m_code = prep_json["power_query_m"]
+    assert "Table.ReplaceValue" in m_code
+    assert "Table.Distinct" in m_code
+    assert "Tashkent" in m_code
+
+    # Verify /studio UI exposes pause-first Data Prep tab
+    studio_html = client.get("/studio").data.decode("utf-8")
+    assert 'data-tab="tabPrep"' in studio_html
+    assert 'id="applyPrepBtn"' in studio_html
+    assert 'id="chart1MapWrap"' in studio_html
+
+    print("[PASS] test_data_prep_workbench_and_m_compiler (Merged-cell repair, fuzzy merge, dedup & M compiler)")
+
+
+def test_geo_map_and_pbip_categories():
+    """Verify Stage B: Offline Uzbekistan & World Geo Map queries + Power BI .pbip dataCategory annotations."""
+    import json as _json
+    import zipfile
+
+    client = app.test_client()
+    csv_text = (
+        "city,revenue,orders\n"
+        "Тошкент,42000,120\n"
+        "Самарканд,18500,55\n"
+        "Buxoro,12400,38\n"
+        "Farg'ona,9800,29\n"
+        "Nukus,6100,17\n"
+    )
+    up_res = client.post(
+        "/api/upload",
+        data={"file": (io.BytesIO(csv_text.encode("utf-8")), "uz_regions.csv")},
+        content_type="multipart/form-data",
+        headers=AUTH_HEADERS,
+    )
+    assert up_res.status_code == 200
+    up_json = up_res.get_json()
+    geo_prof = up_json.get("geo_profile") or {}
+    assert geo_prof.get("has_geo") is True
+    assert geo_prof.get("default_scope") == "uzbekistan"
+
+    sid = up_json["session_id"]
+    q_res = client.post(
+        f"/api/session/{sid}/query",
+        json={
+            "chart_overrides": {
+                "chart1": {"type": "map", "dim": "city", "metric": "revenue", "agg": "sum"}
+            }
+        },
+        headers=AUTH_HEADERS,
+    )
+    assert q_res.status_code == 200
+    q_json = q_res.get_json()
+    map_cfg = q_json["charts"]["chart1"]
+    assert map_cfg["type"] == "map"
+    assert map_cfg["scope"] == "uzbekistan"
+    assert len(map_cfg["points"]) == 5
+    names = {p["name"] for p in map_cfg["points"]}
+    assert "Tashkent" in names and "Samarkand" in names
+
+    # Check Power BI .pbip model.bim has dataCategory="City"
+    zip_res = client.get(f"/api/download/{sid}", headers=AUTH_HEADERS)
+    assert zip_res.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(zip_res.data), "r") as zf:
+        bim_names = [n for n in zf.namelist() if n.endswith("model.bim")]
+        assert len(bim_names) == 1
+        bim = _json.loads(zf.read(bim_names[0]).decode("utf-8"))
+        tables = bim["model"]["tables"]
+        city_cols = [c for t in tables for c in t.get("columns", []) if c.get("name") == "city"]
+        assert len(city_cols) == 1
+        assert city_cols[0].get("dataCategory") == "City"
+
+    print("[PASS] test_geo_map_and_pbip_categories (Uzbekistan offline geo map & .pbip dataCategory)")
+
+
+def test_multi_file_append_and_lookup_join():
+    """Verify Stage C: Multi-file CSV/Excel append (UNION) and secondary Lookup Table Left Join."""
+    client = app.test_client()
+
+    jan_csv = "sku,region,revenue\nSKU-1,Tashkent,1000\nSKU-2,Samarkand,800\n"
+    feb_csv = "sku,region,revenue\nSKU-1,Tashkent,1200\nSKU-3,Bukhara,600\n"
+    lookup_csv = "sku,category,unit_cost\nSKU-1,Electronics,400\nSKU-2,Home,300\nSKU-3,Apparel,200\n"
+
+    up_res = client.post(
+        "/api/upload",
+        data={"file": (io.BytesIO(jan_csv.encode("utf-8")), "jan_sales.csv")},
+        content_type="multipart/form-data",
+        headers=AUTH_HEADERS,
+    )
+    assert up_res.status_code == 200
+    sid = up_res.get_json()["session_id"]
+
+    # 1. Append Feb sales
+    app_res = client.post(
+        f"/api/session/{sid}/append",
+        data={"files": (io.BytesIO(feb_csv.encode("utf-8")), "feb_sales.csv")},
+        content_type="multipart/form-data",
+        headers=AUTH_HEADERS,
+    )
+    assert app_res.status_code == 200
+    app_json = app_res.get_json()
+    assert app_json["success"] is True
+    assert app_json["append_summary"]["total_rows"] == 4
+    assert "source_file" in app_json["table_columns"]
+
+    # 2. Inspect lookup table
+    insp_res = client.post(
+        f"/api/session/{sid}/join-inspect",
+        data={"file": (io.BytesIO(lookup_csv.encode("utf-8")), "sku_catalog.csv")},
+        content_type="multipart/form-data",
+        headers=AUTH_HEADERS,
+    )
+    assert insp_res.status_code == 200
+    insp_json = insp_res.get_json()
+    assert insp_json["suggested_left_key"] == "sku"
+    assert insp_json["suggested_right_key"] == "sku"
+
+    # 3. Left Join lookup table
+    join_res = client.post(
+        f"/api/session/{sid}/join",
+        data={
+            "file": (io.BytesIO(lookup_csv.encode("utf-8")), "sku_catalog.csv"),
+            "left_key": "sku",
+            "right_key": "sku",
+            "how": "left",
+        },
+        content_type="multipart/form-data",
+        headers=AUTH_HEADERS,
+    )
+    assert join_res.status_code == 200
+    join_json = join_res.get_json()
+    assert join_json["success"] is True
+    assert join_json["join_summary"]["match_rate_pct"] == 100.0
+    assert "category" in join_json["table_columns"]
+    assert "unit_cost" in join_json["table_columns"]
+
+    print("[PASS] test_multi_file_append_and_lookup_join (Multi-file UNION append & Lookup Table Left Join)")
+
+
 if __name__ == "__main__":
     test_auth_flow()
     test_index_route()
@@ -1425,6 +1618,9 @@ if __name__ == "__main__":
     test_scheduled_telegram_digests()
     test_regional_presets_and_sql_connector()
     test_telegram_webapp_and_interactive_bot()
+    test_data_prep_workbench_and_m_compiler()
+    test_geo_map_and_pbip_categories()
+    test_multi_file_append_and_lookup_join()
     test_api_sample()
     test_api_upload_csv()
     test_session_persistence()

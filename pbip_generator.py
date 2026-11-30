@@ -72,6 +72,7 @@ def generate_pbip_artifacts(
     }
 
     # 3. Columns mapping for model.bim
+    from geo_mapper import get_pbip_data_category
     columns_tmsl = []
     for col in df.columns:
         dt = get_tmsl_data_type(df[col].dtype, col)
@@ -80,6 +81,9 @@ def generate_pbip_artifacts(
             "dataType": dt,
             "sourceColumn": str(col)
         }
+        geo_cat = get_pbip_data_category(str(col), df[col])
+        if geo_cat:
+            col_def["dataCategory"] = geo_cat
         if dt == "dateTime":
             col_def["formatString"] = "yyyy-mm-dd"
         elif dt == "double" and any(k in col.lower() for k in ["price", "rev", "cost", "margin", "profit", "amount", "salary", "spend", "rate"]):

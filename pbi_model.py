@@ -589,8 +589,8 @@ class PowerBIModelGenerator:
 
         return measures
 
-    def generate_power_query_m(self) -> str:
-        """Generate Power Query M code to import the cleaned CSV directly."""
+    def generate_power_query_m(self, prep_recipe: dict = None) -> str:
+        """Generate Power Query M code to import the cleaned CSV and replay Data Prep steps."""
         col_types = []
         for col in self.df.columns:
             dtype = self.df[col].dtype
@@ -620,12 +620,29 @@ class PowerBIModelGenerator:
     // #"Unpivoted Other Columns" = Table.UnpivotOtherColumns(#"Promoted Headers", {id_cols_quoted}, "{unpivot_info.get('period_col', 'Period')}", "{unpivot_info.get('value_col', 'Amount')}"),
 """
 
+        join_info = self.audit_log.get("lookup_join", {})
+        join_comment = ""
+        if join_info.get("applied"):
+            join_comment = f"""
+    // --- Lookup Table Join Applied: {join_info.get('how', 'left').upper()} JOIN '{join_info.get('right_file', 'lookup')}' ON {join_info.get('left_key')} = {join_info.get('right_key')} ---"""
+
+        extra_m_lines = ""
+        final_step = '#"Changed Type"'
+        if prep_recipe:
+            try:
+                from data_prep import compile_recipe_to_m_steps
+                m_steps, final_step = compile_recipe_to_m_steps(prep_recipe, prev_step='#"Changed Type"')
+                if m_steps:
+                    extra_m_lines = ",\n    // --- AutoBI Data Prep & Normalization Steps ---" + m_steps
+            except Exception:
+                pass
+
         m_code = f"""let
     Source = Csv.Document({source_expr}, [Delimiter=",", Columns={len(self.df.columns)}, Encoding=65001, QuoteStyle=QuoteStyle.None]),
-    #"Promoted Headers" = Table.PromoteHeaders(Source, [PromoteAllScalars=true]),{unpivot_comment}
-    #"Changed Type" = Table.TransformColumnTypes(#"Promoted Headers", {m_types_str})
+    #"Promoted Headers" = Table.PromoteHeaders(Source, [PromoteAllScalars=true]),{unpivot_comment}{join_comment}
+    #"Changed Type" = Table.TransformColumnTypes(#"Promoted Headers", {m_types_str}){extra_m_lines}
 in
-    #"Changed Type"
+    {final_step}
 """
         return m_code
 

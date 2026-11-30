@@ -1104,8 +1104,17 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
+    function switchStudioTab(tabId) {
+        document.querySelectorAll('.tab-btn').forEach(btn => {
+            btn.classList.toggle('active', btn.getAttribute('data-tab') === tabId);
+        });
+        document.querySelectorAll('.tab-panel').forEach(panel => {
+            panel.classList.toggle('active', panel.id === tabId);
+        });
+    }
+
     // --- Render Results ---
-    function renderResults(data) {
+    function renderResults(data, opts = {}) {
         lastRenderedData = data;
         currentSessionId = data.session_id;
         currentReportId = (data.report_meta && data.report_meta.report_id) ? data.report_meta.report_id : null;
@@ -1240,6 +1249,9 @@ document.addEventListener('DOMContentLoaded', () => {
             };
         }
 
+        // 1b. Data Prep & Normalization Workbench
+        renderDataPrep(data);
+
         // 2. Dynamic KPI Cards
         renderKpis(data.kpis);
 
@@ -1264,6 +1276,18 @@ document.addEventListener('DOMContentLoaded', () => {
         resultsContainer.style.display = 'block';
         if (window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.BackButton) {
             window.Telegram.WebApp.BackButton.show();
+        }
+
+        // Pause at Data Prep Workbench by default for fresh uploads/samples;
+        // go directly to Dashboard when Apply Prep completes or reopening a saved report.
+        if (opts && opts.stayOnDashboard) {
+            switchStudioTab('tabDashboard');
+        } else if (opts && opts.stayOnPrep) {
+            switchStudioTab('tabPrep');
+        } else if (data.report_meta && data.report_meta.report_id) {
+            switchStudioTab('tabDashboard');
+        } else {
+            switchStudioTab('tabPrep');
         }
 
         // Re-upload Button in header
@@ -1434,6 +1458,10 @@ document.addEventListener('DOMContentLoaded', () => {
         });
 
         // Populate chart builder selects for chart1 & chart2
+        const geoProfile = (data && data.geo_profile) || { has_geo: false, geo_columns: [] };
+        const hasGeo = Boolean(geoProfile.has_geo && geoProfile.geo_columns && geoProfile.geo_columns.length > 0);
+        const geoKeys = (geoProfile.geo_columns || []).map(g => g.key);
+
         ['chart1', 'chart2'].forEach((slot, idx) => {
             const bar = document.getElementById(`${slot}Controls`);
             if (!bar) return;
@@ -1444,12 +1472,26 @@ document.addEventListener('DOMContentLoaded', () => {
             const currentCfg = (data.charts && data.charts[slot]) || {};
             const savedSpec = activeChartOverrides[slot] || {};
 
+            if (typeSel) {
+                let mapOpt = typeSel.querySelector('option[value="map"]');
+                if (hasGeo && !mapOpt) {
+                    mapOpt = document.createElement('option');
+                    mapOpt.value = 'map';
+                    mapOpt.textContent = t('cb_type_map');
+                    typeSel.appendChild(mapOpt);
+                } else if (!hasGeo && mapOpt) {
+                    mapOpt.remove();
+                } else if (hasGeo && mapOpt) {
+                    mapOpt.textContent = t('cb_type_map');
+                }
+            }
+
             if (dimSel) {
                 dimSel.innerHTML = '';
                 dims.forEach(d => {
                     const o = document.createElement('option');
                     o.value = d.key;
-                    o.textContent = d.label;
+                    o.textContent = geoKeys.includes(d.key) ? `🗺️ ${d.label}` : d.label;
                     dimSel.appendChild(o);
                 });
                 if (savedSpec.dim && dims.some(d => d.key === savedSpec.dim)) {
@@ -1488,8 +1530,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
             const onBuilderChange = () => {
                 if (!dimSel || !dimSel.value) return;
+                const chosenType = typeSel ? typeSel.value : 'bar';
+                // Auto-select first geo column if user picks Map on a non-geo dimension
+                if (chosenType === 'map' && hasGeo && !geoKeys.includes(dimSel.value)) {
+                    dimSel.value = geoKeys[0];
+                }
                 activeChartOverrides[slot] = {
-                    type: typeSel ? typeSel.value : 'bar',
+                    type: chosenType,
                     dim: dimSel.value,
                     metric: metricSel ? metricSel.value : '__count__',
                     agg: aggSel ? aggSel.value : 'sum',
@@ -1501,6 +1548,376 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (sel) sel.onchange = onBuilderChange;
             });
         });
+    }
+
+    // --- Stage A & C: Data Prep & Normalization Workbench ---
+    let pendingJoinFile = null;
+
+    function renderDataPrep(data) {
+        const prof = (data && data.prep_profile) || {};
+        const cols = prof.columns || [];
+        const merges = prof.suggested_merges || [];
+        const audit = (data && data.audit_log) || {};
+        const prepSummary = (data && data.prep_summary) || null;
+        const geoProf = (data && data.geo_profile) || { has_geo: false, geo_columns: [] };
+
+        const scoreEl = document.getElementById('prepReadinessScore');
+        const badgeEl = document.getElementById('prepReadinessBadge');
+        const pillsEl = document.getElementById('prepSummaryPills');
+        const mergesWrap = document.getElementById('prepMergesWrap');
+        const mergesList = document.getElementById('prepMergesList');
+        const tbody = document.getElementById('prepColumnsTbody');
+        const dupPill = document.getElementById('prepDupCountPill');
+        const dedupMode = document.getElementById('prepDedupMode');
+        const dedupKey = document.getElementById('prepDedupKey');
+        const dedupKeep = document.getElementById('prepDedupKeep');
+        const applyBtn = document.getElementById('applyPrepBtn');
+        const skipBtn = document.getElementById('skipToDashboardBtn');
+
+        const score = typeof prof.readiness_score === 'number' ? prof.readiness_score : 100;
+        if (scoreEl) {
+            if (prepSummary && typeof prepSummary.before_readiness_score === 'number') {
+                scoreEl.textContent = `${prepSummary.before_readiness_score}% → ${score}%`;
+            } else {
+                scoreEl.textContent = `${score}%`;
+            }
+        }
+        if (badgeEl) {
+            badgeEl.classList.remove('score-high', 'score-mid', 'score-low');
+            badgeEl.classList.add(score >= 85 ? 'score-high' : (score >= 65 ? 'score-mid' : 'score-low'));
+        }
+
+        if (pillsEl) {
+            const parts = [
+                `${(prof.row_count || 0).toLocaleString()} ${t('prep_rows')}`,
+                `${prof.column_count || cols.length} ${t('prep_cols')}`,
+            ];
+            const dupCnt = prof.exact_duplicate_rows || prof.duplicate_row_count || 0;
+            if (dupCnt > 0) {
+                parts.push(`⚠️ ${dupCnt} ${t('prep_dups')}`);
+            }
+            if (audit.merged_cells_repaired > 0) {
+                parts.push(`🧩 ${audit.merged_cells_repaired} ${t('prep_merged_fixed')}`);
+            }
+            if (geoProf.has_geo) {
+                parts.push(`🗺️ ${geoProf.geo_columns.length} ${t('prep_geo_ready')}`);
+            }
+            pillsEl.textContent = parts.join('  ·  ');
+        }
+
+        const dupCntTotal = prof.exact_duplicate_rows || prof.duplicate_row_count || 0;
+        if (dupPill) {
+            dupPill.textContent = `${dupCntTotal} ${t('prep_dups')}`;
+        }
+
+        if (dedupKey) {
+            dedupKey.innerHTML = '';
+            cols.forEach(c => {
+                const o = document.createElement('option');
+                o.value = c.key;
+                o.textContent = c.label || c.key;
+                dedupKey.appendChild(o);
+            });
+        }
+        if (dedupMode) {
+            dedupMode.value = (dupCntTotal > 0) ? 'exact_rows' : 'none';
+            const syncDedupUi = () => {
+                const isKey = dedupMode.value === 'by_key';
+                if (dedupKey) dedupKey.style.display = isKey ? 'inline-block' : 'none';
+                if (dedupKeep) dedupKeep.style.display = isKey ? 'inline-block' : 'none';
+            };
+            dedupMode.onchange = syncDedupUi;
+            syncDedupUi();
+        }
+
+        // Suggested Entity Merges
+        if (mergesWrap && mergesList) {
+            mergesList.innerHTML = '';
+            if (merges.length > 0) {
+                mergesWrap.style.display = 'block';
+                merges.forEach((m, idx) => {
+                    const colLbl = m.column_label || m.col_label || m.column || m.col || '';
+                    const chip = document.createElement('label');
+                    chip.className = 'prep-merge-chip';
+                    chip.innerHTML = `
+                        <input type="checkbox" class="prep-merge-cb" data-idx="${idx}" checked>
+                        <span><strong>${escapeHtml(colLbl)}</strong>: ${escapeHtml((m.variants || []).join(', '))} → <span class="merge-canon">${escapeHtml(m.canonical)}</span></span>
+                    `;
+                    mergesList.appendChild(chip);
+                });
+            } else {
+                mergesWrap.style.display = 'none';
+            }
+        }
+
+        // Column Health & Normalization Grid
+        if (tbody) {
+            tbody.innerHTML = '';
+            cols.forEach(c => {
+                const tr = document.createElement('tr');
+                tr.setAttribute('data-col-key', c.key);
+                const badges = [];
+                if (c.null_pct > 0) {
+                    badges.push(`<span class="prep-tag ${c.null_pct > 15 ? 'tag-warn' : 'tag-muted'}">${c.null_pct}% null</span>`);
+                } else {
+                    badges.push(`<span class="prep-tag tag-ok">100% filled</span>`);
+                }
+                badges.push(`<span class="prep-tag tag-muted">${c.unique_count} uniq</span>`);
+                if (c.outlier_count > 0) {
+                    badges.push(`<span class="prep-tag tag-warn">${c.outlier_count} outliers</span>`);
+                }
+                if (c.geo_role) {
+                    badges.push(`<span class="prep-tag tag-geo">🗺️ ${escapeHtml(c.geo_role)}</span>`);
+                }
+                const cType = c.dtype || c.inferred_type || 'text';
+                const isNum = cType === 'number' || cType === 'integer' || cType === 'numeric';
+                const isText = cType === 'text';
+
+                tr.innerHTML = `
+                    <td style="text-align:center;"><input type="checkbox" class="prep-drop-cb" title="Drop column"></td>
+                    <td>
+                        <div class="prep-col-name">${escapeHtml(c.label || c.key)}</div>
+                        <div class="prep-col-key">${escapeHtml(c.key)}</div>
+                    </td>
+                    <td><div class="prep-tags-wrap">${badges.join('')}</div></td>
+                    <td>
+                        <select class="cb-select prep-type-sel">
+                            <option value="">Auto (${escapeHtml(cType)})</option>
+                            <option value="text">Text</option>
+                            <option value="number">Number</option>
+                            <option value="integer">Integer</option>
+                            <option value="date">Date</option>
+                        </select>
+                    </td>
+                    <td>
+                        <select class="cb-select prep-null-sel">
+                            <option value="keep">Keep nulls</option>
+                            <option value="drop_rows">Drop null rows</option>
+                            ${isNum ? '<option value="fill_zero">Fill 0</option><option value="fill_mean">Fill Mean</option><option value="fill_median">Fill Median</option>' : ''}
+                            <option value="ffill">Forward Fill</option>
+                            ${isText ? '<option value="fill_unknown">Fill "Unknown"</option>' : ''}
+                        </select>
+                    </td>
+                    <td>
+                        ${isText ? `
+                        <select class="cb-select prep-text-sel">
+                            <option value="">Trim whitespace</option>
+                            <option value="title">Trim + Title Case</option>
+                            <option value="upper">Trim + UPPERCASE</option>
+                            <option value="lower">Trim + lowercase</option>
+                        </select>` : '<span style="color:var(--text-muted);font-size:11px;">—</span>'}
+                    </td>
+                `;
+                tbody.appendChild(tr);
+            });
+        }
+
+        // Skip button
+        if (skipBtn) {
+            skipBtn.onclick = () => switchStudioTab('tabDashboard');
+        }
+
+        // Apply Prep & Open BI Dashboard
+        if (applyBtn) {
+            applyBtn.disabled = false;
+            applyBtn.onclick = async () => {
+                if (!currentSessionId) return;
+                const dropCols = [];
+                const castTypes = {};
+                const nullStrategies = {};
+                const textNormalize = {};
+
+                if (tbody) {
+                    tbody.querySelectorAll('tr[data-col-key]').forEach(tr => {
+                        const key = tr.getAttribute('data-col-key');
+                        const dropCb = tr.querySelector('.prep-drop-cb');
+                        if (dropCb && dropCb.checked) {
+                            dropCols.push(key);
+                            return;
+                        }
+                        const typeSel = tr.querySelector('.prep-type-sel');
+                        if (typeSel && typeSel.value) castTypes[key] = typeSel.value;
+
+                        const nullSel = tr.querySelector('.prep-null-sel');
+                        if (nullSel && nullSel.value && nullSel.value !== 'keep') {
+                            nullStrategies[key] = nullSel.value;
+                        }
+
+                        const textSel = tr.querySelector('.prep-text-sel');
+                        if (textSel) {
+                            textNormalize[key] = { trim: true, case: textSel.value || '' };
+                        }
+                    });
+                }
+
+                // Value merges from checked chips
+                const valueMerges = {};
+                if (mergesList) {
+                    mergesList.querySelectorAll('.prep-merge-cb:checked').forEach(cb => {
+                        const m = merges[parseInt(cb.getAttribute('data-idx'), 10)];
+                        const colKey = m && (m.column || m.col);
+                        if (colKey && m.canonical && Array.isArray(m.variants)) {
+                            if (!valueMerges[colKey]) valueMerges[colKey] = {};
+                            m.variants.forEach(v => { valueMerges[colKey][v] = m.canonical; });
+                        }
+                    });
+                }
+
+                const dedup = { mode: dedupMode ? dedupMode.value : 'none' };
+                if (dedup.mode === 'by_key' && dedupKey && dedupKey.value) {
+                    dedup.keys = [dedupKey.value];
+                    dedup.keep = dedupKeep ? dedupKeep.value : 'first';
+                }
+
+                const recipe = {
+                    drop_columns: dropCols,
+                    cast_types: castTypes,
+                    null_strategies: nullStrategies,
+                    text_normalize: textNormalize,
+                    value_merges: valueMerges,
+                    dedup: dedup,
+                };
+
+                applyBtn.disabled = true;
+                const origTxt = applyBtn.textContent;
+                applyBtn.textContent = t('prep_applying');
+                try {
+                    const res = await fetch(`/api/session/${currentSessionId}/prep`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ recipe }),
+                    });
+                    const json = await res.json();
+                    if (res.ok && json.success) {
+                        renderResults(json, { stayOnDashboard: true });
+                    } else {
+                        alert(json.error || 'Failed to apply data preparation recipe.');
+                    }
+                } catch (err) {
+                    alert(t('err_server') + err.message);
+                } finally {
+                    applyBtn.disabled = false;
+                    applyBtn.textContent = origTxt;
+                }
+            };
+        }
+
+        // Stage C: Append Files
+        const appendBtn = document.getElementById('appendFilesBtn');
+        const appendInput = document.getElementById('appendFilesInput');
+        const combineStatus = document.getElementById('prepCombineStatus');
+        if (appendBtn && appendInput) {
+            appendBtn.onclick = () => appendInput.click();
+            appendInput.onchange = async () => {
+                if (!appendInput.files || !appendInput.files.length || !currentSessionId) return;
+                const fd = new FormData();
+                Array.from(appendInput.files).forEach(f => fd.append('files', f));
+                appendBtn.disabled = true;
+                try {
+                    const res = await fetch(`/api/session/${currentSessionId}/append`, { method: 'POST', body: fd });
+                    const json = await res.json();
+                    if (res.ok && json.success) {
+                        if (combineStatus) {
+                            combineStatus.style.display = 'inline-block';
+                            combineStatus.textContent = `+${json.append_summary ? json.append_summary.added_rows : 0} rows appended`;
+                        }
+                        renderResults(json, { stayOnPrep: true });
+                    } else {
+                        alert(json.error || 'Append failed.');
+                    }
+                } catch (err) {
+                    alert(t('err_server') + err.message);
+                } finally {
+                    appendBtn.disabled = false;
+                    appendInput.value = '';
+                }
+            };
+        }
+
+        // Stage C: Lookup Join
+        const joinBtn = document.getElementById('joinFileBtn');
+        const joinInput = document.getElementById('joinFileInput');
+        const joinWrap = document.getElementById('joinControlsWrap');
+        const joinBadge = document.getElementById('joinFileNameBadge');
+        const joinLeftSel = document.getElementById('joinLeftKey');
+        const joinRightSel = document.getElementById('joinRightKey');
+        const joinHowSel = document.getElementById('joinHowSelect');
+        const applyJoinBtn = document.getElementById('applyJoinBtn');
+
+        if (joinBtn && joinInput) {
+            joinBtn.onclick = () => joinInput.click();
+            joinInput.onchange = async () => {
+                if (!joinInput.files || !joinInput.files.length || !currentSessionId) return;
+                pendingJoinFile = joinInput.files[0];
+                const fd = new FormData();
+                fd.append('file', pendingJoinFile);
+                try {
+                    const res = await fetch(`/api/session/${currentSessionId}/join-inspect`, { method: 'POST', body: fd });
+                    const json = await res.json();
+                    if (!res.ok || !json.success) {
+                        alert(json.error || 'Could not inspect lookup table.');
+                        return;
+                    }
+                    if (joinBadge) joinBadge.textContent = `${json.right_filename} (${json.right_rows} rows)`;
+                    if (joinLeftSel) {
+                        joinLeftSel.innerHTML = '';
+                        cols.forEach(c => {
+                            const o = document.createElement('option');
+                            o.value = c.key;
+                            o.textContent = c.label || c.key;
+                            joinLeftSel.appendChild(o);
+                        });
+                        if (json.suggested_left_key) joinLeftSel.value = json.suggested_left_key;
+                    }
+                    if (joinRightSel) {
+                        joinRightSel.innerHTML = '';
+                        (json.right_columns || []).forEach(rc => {
+                            const o = document.createElement('option');
+                            o.value = rc.key;
+                            o.textContent = rc.label || rc.key;
+                            joinRightSel.appendChild(o);
+                        });
+                        if (json.suggested_right_key) joinRightSel.value = json.suggested_right_key;
+                    }
+                    if (joinWrap) joinWrap.style.display = 'flex';
+                } catch (err) {
+                    alert(t('err_server') + err.message);
+                } finally {
+                    joinInput.value = '';
+                }
+            };
+        }
+
+        if (applyJoinBtn) {
+            applyJoinBtn.onclick = async () => {
+                if (!pendingJoinFile || !currentSessionId) return;
+                const fd = new FormData();
+                fd.append('file', pendingJoinFile);
+                fd.append('left_key', joinLeftSel ? joinLeftSel.value : '');
+                fd.append('right_key', joinRightSel ? joinRightSel.value : '');
+                fd.append('how', joinHowSel ? joinHowSel.value : 'left');
+                applyJoinBtn.disabled = true;
+                try {
+                    const res = await fetch(`/api/session/${currentSessionId}/join`, { method: 'POST', body: fd });
+                    const json = await res.json();
+                    if (res.ok && json.success) {
+                        pendingJoinFile = null;
+                        if (joinWrap) joinWrap.style.display = 'none';
+                        if (combineStatus && json.join_summary) {
+                            combineStatus.style.display = 'inline-block';
+                            combineStatus.textContent = `Joined (${json.join_summary.match_rate_pct}% match)`;
+                        }
+                        renderResults(json, { stayOnPrep: true });
+                    } else {
+                        alert(json.error || 'Lookup join failed.');
+                    }
+                } catch (err) {
+                    alert(t('err_server') + err.message);
+                } finally {
+                    applyJoinBtn.disabled = false;
+                }
+            };
+        }
     }
 
     // --- Dynamic KPI Rendering ---
@@ -1688,10 +2105,90 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+    // --- Stage B: Offline Interactive Geographic Map Renderer ---
+    function renderGeoMap(containerEl, cfg, isLightTheme) {
+        if (!containerEl) return;
+        const points = Array.isArray(cfg.points) ? cfg.points : [];
+        if (!points.length) {
+            containerEl.innerHTML = `<div class="geo-empty-state">${escapeHtml(t('geo_no_points'))}</div>`;
+            return;
+        }
+        const scope = cfg.scope || 'world';
+        const bounds = scope === 'uzbekistan'
+            ? { minLon: 55.8, maxLon: 73.5, minLat: 37.0, maxLat: 45.8 }
+            : { minLon: -165, maxLon: 175, minLat: -55, maxLat: 74 };
+
+        const W = 540, H = 260, pad = 26;
+        const projX = (lon) => pad + ((lon - bounds.minLon) / Math.max(bounds.maxLon - bounds.minLon, 1)) * (W - pad * 2);
+        const projY = (lat) => (H - pad) - ((lat - bounds.minLat) / Math.max(bounds.maxLat - bounds.minLat, 1)) * (H - pad * 2);
+        const maxVal = Math.max(...points.map(p => Math.abs(Number(p.value) || 0)), 1);
+
+        const gridStroke = isLightTheme ? 'rgba(15,23,42,0.08)' : 'rgba(148,163,184,0.14)';
+        const landFill = isLightTheme ? 'rgba(99,102,241,0.08)' : 'rgba(99,102,241,0.12)';
+        const landStroke = isLightTheme ? 'rgba(99,102,241,0.38)' : 'rgba(99,102,241,0.48)';
+        const labelColor = isLightTheme ? '#1e293b' : '#e2e8f0';
+        const palette = ['#06b6d4', '#6366f1', '#10b981', '#f59e0b', '#ec4899', '#8b5cf6'];
+
+        let gridLines = '';
+        for (let i = 1; i < 5; i++) {
+            const gx = (W / 5) * i, gy = (H / 5) * i;
+            gridLines += `<line x1="${gx}" y1="0" x2="${gx}" y2="${H}" stroke="${gridStroke}" stroke-dasharray="3,4"/>`;
+            gridLines += `<line x1="0" y1="${gy}" x2="${W}" y2="${gy}" stroke="${gridStroke}" stroke-dasharray="3,4"/>`;
+        }
+
+        const outline = scope === 'uzbekistan'
+            ? `<path d="M 46,52 L 134,38 L 214,66 L 306,96 L 404,108 L 474,128 L 502,146 L 460,174 L 392,188 L 334,226 L 254,214 L 188,174 L 106,140 L 50,112 Z" fill="${landFill}" stroke="${landStroke}" stroke-width="1.6"/>`
+            : `<rect x="14" y="14" width="${W - 28}" height="${H - 28}" rx="12" fill="${landFill}" stroke="${landStroke}" stroke-width="1"/>`;
+
+        let bubbles = '';
+        points.forEach((p, idx) => {
+            const cx = projX(Number(p.lon));
+            const cy = projY(Number(p.lat));
+            const ratio = Math.sqrt(Math.abs(Number(p.value) || 0) / maxVal);
+            const r = 5.5 + ratio * 15.5;
+            const color = palette[idx % palette.length];
+            const safeName = escapeHtml(String(p.name || ''));
+            const valFmt = Number(p.value || 0).toLocaleString();
+            bubbles += `
+                <g class="geo-bubble" data-name="${safeName}" data-val="${valFmt}" data-share="${p.share_pct || 0}" data-cnt="${p.count || 0}">
+                    <circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${r.toFixed(1)}" fill="${color}" fill-opacity="0.68" stroke="${color}" stroke-width="1.8" style="cursor:pointer;"/>
+                    <text x="${cx.toFixed(1)}" y="${(cy - r - 4).toFixed(1)}" text-anchor="middle" fill="${labelColor}" font-size="9.5" font-weight="600" style="pointer-events:none;">${safeName}</text>
+                </g>
+            `;
+        });
+
+        const scopeLabel = scope === 'uzbekistan' ? '🇺🇿 Uzbekistan' : '🌍 Global';
+        containerEl.innerHTML = `
+            <div class="geo-scope-pill">${scopeLabel} · ${points.length} ${escapeHtml(t('geo_locations'))}</div>
+            <div class="geo-tooltip" style="display:none;"></div>
+            <svg viewBox="0 0 ${W} ${H}" class="geo-svg">${gridLines}${outline}${bubbles}</svg>
+        `;
+
+        const tooltip = containerEl.querySelector('.geo-tooltip');
+        containerEl.querySelectorAll('.geo-bubble').forEach(g => {
+            g.addEventListener('mouseenter', () => {
+                if (!tooltip) return;
+                tooltip.innerHTML = `<strong>${g.getAttribute('data-name')}</strong><br>${escapeHtml(cfg.series_label || 'Value')}: <b>${g.getAttribute('data-val')}</b> (${g.getAttribute('data-share')}%)`;
+                tooltip.style.display = 'block';
+            });
+            g.addEventListener('mousemove', (ev) => {
+                if (!tooltip) return;
+                const rect = containerEl.getBoundingClientRect();
+                tooltip.style.left = `${Math.min(ev.clientX - rect.left + 12, rect.width - 170)}px`;
+                tooltip.style.top = `${Math.max(ev.clientY - rect.top - 42, 8)}px`;
+            });
+            g.addEventListener('mouseleave', () => {
+                if (tooltip) tooltip.style.display = 'none';
+            });
+        });
+    }
+
     // --- Dynamic Chart Rendering ---
     function renderCharts(charts) {
         if (chart1Instance) chart1Instance.destroy();
         if (chart2Instance) chart2Instance.destroy();
+        chart1Instance = null;
+        chart2Instance = null;
 
         const colors = [
             '#6366f1', '#06b6d4', '#10b981', '#f59e0b', '#ec4899', '#8b5cf6'
@@ -1703,12 +2200,25 @@ document.addEventListener('DOMContentLoaded', () => {
         const chartGridColor = isLightTheme ? 'rgba(15, 23, 42, 0.08)' : 'rgba(255, 255, 255, 0.05)';
         const chartSurfaceBorder = isLightTheme ? '#ffffff' : '#090d16';
 
-        function createChartInstance(cfg, canvasEl, titleEl, defaultType, multiBar) {
+        function createChartInstance(cfg, canvasEl, mapWrapEl, titleEl, defaultType, multiBar) {
             if (!cfg || !canvasEl) return null;
             const cType = cfg.type || defaultType;
+            if (titleEl) titleEl.textContent = cfg.title || '';
+
+            if (cType === 'map' && mapWrapEl) {
+                canvasEl.style.display = 'none';
+                mapWrapEl.style.display = 'block';
+                renderGeoMap(mapWrapEl, cfg, isLightTheme);
+                return null;
+            }
+            if (mapWrapEl) {
+                mapWrapEl.style.display = 'none';
+                mapWrapEl.innerHTML = '';
+            }
+            canvasEl.style.display = 'block';
+
             const isDoughnut = cType === 'doughnut';
             const isLine = cType === 'line';
-            if (titleEl) titleEl.textContent = cfg.title || '';
             const ctx = canvasEl.getContext('2d');
             const labels = Object.keys(cfg.data || {});
             const values = Object.values(cfg.data || {});
@@ -1769,6 +2279,7 @@ document.addEventListener('DOMContentLoaded', () => {
         chart1Instance = createChartInstance(
             charts.chart1,
             document.getElementById('chart1Canvas'),
+            document.getElementById('chart1MapWrap'),
             document.getElementById('chart1Title'),
             'bar',
             false
@@ -1776,6 +2287,7 @@ document.addEventListener('DOMContentLoaded', () => {
         chart2Instance = createChartInstance(
             charts.chart2,
             document.getElementById('chart2Canvas'),
+            document.getElementById('chart2MapWrap'),
             document.getElementById('chart2Title'),
             'doughnut',
             true

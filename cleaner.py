@@ -46,6 +46,7 @@ class SelfHealingCleaner:
             "cleaned_row_count": 0,
             "selected_sheet": self.sheet_name,
             "available_sheets": [],
+            "merged_cells_repaired": 0,
             "dropped_rows": [],
             "inferred_calculations": [],
             "renamed_columns": {},
@@ -103,7 +104,7 @@ class SelfHealingCleaner:
         return pd.read_csv(file_source, encoding="utf-8", errors="replace")
 
     def _load_excel_smart(self, file_source, sheet_name=None) -> tuple:
-        """Load Excel workbook with sheet detection."""
+        """Load Excel workbook with sheet detection, merged-cell unmerge/fill, and grouped-header rescue."""
         if hasattr(file_source, "seek"):
             file_source.seek(0)
         excel_file = pd.ExcelFile(file_source)
@@ -111,7 +112,6 @@ class SelfHealingCleaner:
         chosen_sheet = sheet_name
 
         if not chosen_sheet:
-            # If multiple sheets, pick the sheet with most non-empty rows
             if len(sheets) == 1:
                 chosen_sheet = sheets[0]
             else:
@@ -128,6 +128,71 @@ class SelfHealingCleaner:
                         continue
                 chosen_sheet = best_sheet
 
+        # Inspect for merged cells in .xlsx workbooks using openpyxl
+        is_xlsx = True
+        if isinstance(file_source, str) and file_source.lower().endswith(".xls"):
+            is_xlsx = False
+        elif not isinstance(file_source, str) and self.filename.lower().endswith(".xls"):
+            is_xlsx = False
+
+        if is_xlsx:
+            try:
+                import openpyxl
+                if hasattr(file_source, "seek"):
+                    file_source.seek(0)
+                wb = openpyxl.load_workbook(file_source, data_only=True)
+                if chosen_sheet in wb.sheetnames:
+                    ws = wb[chosen_sheet]
+                    merged_ranges = list(ws.merged_cells.ranges)
+                    if merged_ranges:
+                        repaired = 0
+                        row1_horiz_merges = False
+                        for mr in merged_ranges:
+                            min_col, min_row, max_col, max_row = mr.bounds
+                            top_val = ws.cell(row=min_row, column=min_col).value
+                            if min_row == 1 and max_col > min_col:
+                                row1_horiz_merges = True
+                            ws.unmerge_cells(str(mr))
+                            for r in range(min_row, max_row + 1):
+                                for c in range(min_col, max_col + 1):
+                                    if r == min_row and c == min_col:
+                                        continue
+                                    ws.cell(row=r, column=c).value = top_val
+                                    repaired += 1
+                        self.audit_log["merged_cells_repaired"] = repaired
+
+                        rows = list(ws.iter_rows(values_only=True))
+                        if len(rows) >= 2:
+                            # Detect 2-row grouped headers (e.g. Q1 merged over Rev / Cost)
+                            if row1_horiz_merges and len(rows) >= 3:
+                                r0 = rows[0]
+                                r1 = rows[1]
+                                r1_str_ratio = sum(1 for v in r1 if isinstance(v, str) and v.strip()) / max(len(r1), 1)
+                                if r1_str_ratio >= 0.4:
+                                    headers = []
+                                    for idx_c, (h0, h1) in enumerate(zip(r0, r1)):
+                                        s0 = str(h0).strip() if h0 is not None else ""
+                                        s1 = str(h1).strip() if h1 is not None else ""
+                                        if s0 and s1 and s0.lower() != s1.lower():
+                                            headers.append(f"{s0} {s1}")
+                                        else:
+                                            headers.append(s1 or s0 or f"col_{idx_c}")
+                                    data_rows = rows[2:]
+                                else:
+                                    headers = [str(v).strip() if v is not None else f"col_{i}" for i, v in enumerate(r0)]
+                                    data_rows = rows[1:]
+                            else:
+                                headers = [str(v).strip() if v is not None else f"col_{i}" for i, v in enumerate(rows[0])]
+                                data_rows = rows[1:]
+                            df = pd.DataFrame(data_rows, columns=headers)
+                            wb.close()
+                            return df, chosen_sheet, sheets
+                wb.close()
+            except Exception:
+                pass
+
+        if hasattr(file_source, "seek"):
+            file_source.seek(0)
         df = excel_file.parse(chosen_sheet)
         return df, chosen_sheet, sheets
 
@@ -756,11 +821,12 @@ class SelfHealingCleaner:
                         })
 
         # 5. Type Inference and Sanitization
+        from data_prep import parse_mixed_dates
         for col in df.columns:
             str_col = str(col)
             # Check for date candidates
             if "date" in str_col or "time" in str_col:
-                df[col] = pd.to_datetime(df[col], errors='coerce')
+                df[col] = parse_mixed_dates(df[col])
                 self.audit_log["datatype_conversions"][str_col] = "datetime64"
             elif any(k in str_col for k in ["price", "revenue", "cost", "margin", "amount", "spend", "salary", "budget", "profit", "opex", "capex"]):
                 if df[col].dtype == object:

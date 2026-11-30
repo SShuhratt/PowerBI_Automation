@@ -258,22 +258,131 @@
 
             <!-- Tab Navigation -->
             <nav class="tab-navigation" aria-label="Analysis Tabs">
-                <button class="tab-btn active" data-tab="tabDashboard" data-i18n="tab_dashboard_full">
+                <button class="tab-btn active" data-tab="tabPrep" data-i18n="tab_prep_full">
+                    🛠 Data Prep &amp; Normalization
+                </button>
+                <button class="tab-btn" data-tab="tabDashboard" data-i18n="tab_dashboard_full">
                     📊 Executive Dashboard
                 </button>
                 <button class="tab-btn" data-tab="tabAudit" data-i18n="tab_audit_full">
                     🛡️ Self-Healing Audit Trail
                 </button>
                 <button class="tab-btn" data-tab="tabDax" data-i18n="tab_dax_full">
-                    📐 Power BI & DAX Studio
+                    📐 Power BI &amp; DAX Studio
                 </button>
                 <button class="tab-btn" data-tab="tabData" data-i18n="tab_data_full">
                     📋 Clean Data Explorer
                 </button>
             </nav>
 
+            <!-- Tab 0: Data Prep & Normalization Workbench (Default Pause Step) -->
+            <section id="tabPrep" class="tab-panel active">
+                <div class="prep-header-card">
+                    <div class="prep-header-left">
+                        <div id="prepReadinessBadge" class="readiness-badge">
+                            <span class="readiness-label" data-i18n="prep_readiness_label">BI Readiness</span>
+                            <strong id="prepReadinessScore">100%</strong>
+                        </div>
+                        <div class="prep-summary-text">
+                            <h3 data-i18n="prep_title">Data Preparation &amp; Normalization Workbench</h3>
+                            <p id="prepSummaryPills" class="prep-pills"></p>
+                        </div>
+                    </div>
+                    <div class="prep-header-actions">
+                        <button type="button" id="skipToDashboardBtn" class="btn btn-secondary" data-i18n="prep_skip_btn">
+                            Open BI Dashboard
+                        </button>
+                        <button type="button" id="applyPrepBtn" class="btn btn-emerald" data-i18n="prep_apply_btn">
+                            🚀 Apply Prep &amp; Open BI Dashboard →
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Suggested Entity Merges Strip -->
+                <div id="prepMergesWrap" class="prep-card" style="display: none;">
+                    <div class="prep-card-head">
+                        <h4 data-i18n="prep_merges_title">✨ Detected Multilingual / Fuzzy Entity Clusters</h4>
+                        <span class="prep-hint" data-i18n="prep_merges_sub">Unify duplicate spellings (e.g. Тошкент / Toshkent → Tashkent) into Power Query M</span>
+                    </div>
+                    <div id="prepMergesList" class="prep-merges-grid"></div>
+                </div>
+
+                <!-- Deduplication & Combine Data Bar -->
+                <div class="prep-toolbar-grid">
+                    <div class="prep-card">
+                        <div class="prep-card-head">
+                            <h4 data-i18n="prep_dedup_title">🧹 Deduplication</h4>
+                            <span id="prepDupCountPill" class="prep-mini-pill">0 exact duplicates</span>
+                        </div>
+                        <div class="prep-inline-controls">
+                            <select id="prepDedupMode" class="cb-select" aria-label="Deduplication mode">
+                                <option value="none" data-i18n="prep_dedup_none">Keep all rows</option>
+                                <option value="exact_rows" data-i18n="prep_dedup_exact">Remove exact duplicate rows</option>
+                                <option value="by_key" data-i18n="prep_dedup_key">Deduplicate by key column</option>
+                            </select>
+                            <select id="prepDedupKey" class="cb-select" style="display: none;" aria-label="Deduplication key"></select>
+                            <select id="prepDedupKeep" class="cb-select" style="display: none;" aria-label="Keep first or last">
+                                <option value="first">Keep First</option>
+                                <option value="last">Keep Last</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <div class="prep-card">
+                        <div class="prep-card-head">
+                            <h4 data-i18n="prep_combine_title">🔗 Combine Data (Append / Lookup Join)</h4>
+                            <span id="prepCombineStatus" class="prep-mini-pill" style="display: none;"></span>
+                        </div>
+                        <div class="prep-inline-controls">
+                            <input type="file" id="appendFilesInput" accept=".xlsx,.xls,.csv" multiple style="display: none;">
+                            <button type="button" id="appendFilesBtn" class="btn btn-secondary" style="padding: 7px 12px; font-size: 12px;" data-i18n="prep_append_btn">
+                                + Append Files (.xlsx/.csv)
+                            </button>
+                            <input type="file" id="joinFileInput" accept=".xlsx,.xls,.csv" style="display: none;">
+                            <button type="button" id="joinFileBtn" class="btn btn-secondary" style="padding: 7px 12px; font-size: 12px;" data-i18n="prep_join_btn">
+                                + Lookup Join Table
+                            </button>
+                        </div>
+                        <div id="joinControlsWrap" class="join-controls-bar" style="display: none;">
+                            <span id="joinFileNameBadge" class="prep-mini-pill"></span>
+                            <select id="joinLeftKey" class="cb-select" aria-label="Left join key"></select>
+                            <span style="color: var(--text-muted); font-size: 12px;">=</span>
+                            <select id="joinRightKey" class="cb-select" aria-label="Right join key"></select>
+                            <select id="joinHowSelect" class="cb-select" aria-label="Join type">
+                                <option value="left">Left Join</option>
+                                <option value="inner">Inner Join</option>
+                            </select>
+                            <button type="button" id="applyJoinBtn" class="btn btn-primary" style="padding: 6px 12px; font-size: 12px;" data-i18n="prep_apply_join_btn">Apply Join</button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Column Health & Normalization Grid -->
+                <div class="prep-card" style="padding: 0; overflow: hidden;">
+                    <div class="prep-card-head" style="padding: 14px 18px; border-bottom: 1px solid var(--border-subtle); margin-bottom: 0;">
+                        <h4 data-i18n="prep_cols_title">📊 Column Health, Typing &amp; Null Normalization</h4>
+                        <span class="prep-hint" data-i18n="prep_cols_sub">Every rule compiles into executable Power Query (M) steps for Power BI Desktop</span>
+                    </div>
+                    <div class="table-wrapper">
+                        <table class="prep-table">
+                            <thead>
+                                <tr>
+                                    <th style="width: 44px;" data-i18n="prep_th_drop">Drop</th>
+                                    <th data-i18n="prep_th_column">Column</th>
+                                    <th data-i18n="prep_th_health">Health &amp; Signals</th>
+                                    <th data-i18n="prep_th_type">Target Type</th>
+                                    <th data-i18n="prep_th_nulls">Null Strategy</th>
+                                    <th data-i18n="prep_th_text">Text Normalization</th>
+                                </tr>
+                            </thead>
+                            <tbody id="prepColumnsTbody"></tbody>
+                        </table>
+                    </div>
+                </div>
+            </section>
+
             <!-- Tab 1: Executive Dashboard -->
-            <section id="tabDashboard" class="tab-panel active">
+            <section id="tabDashboard" class="tab-panel">
                 <!-- Executive Anomaly Alert Banner -->
                 <div id="dashboardAlertBanner" class="dashboard-anomaly-banner"></div>
 
@@ -315,6 +424,7 @@
                         </div>
                         <div style="position: relative; height: 260px;">
                             <canvas id="chart1Canvas"></canvas>
+                            <div id="chart1MapWrap" class="geo-map-wrap" style="display: none;"></div>
                         </div>
                     </div>
                     <div class="chart-card">
@@ -339,6 +449,7 @@
                         </div>
                         <div style="position: relative; height: 260px;">
                             <canvas id="chart2Canvas"></canvas>
+                            <div id="chart2MapWrap" class="geo-map-wrap" style="display: none;"></div>
                         </div>
                     </div>
                 </div>

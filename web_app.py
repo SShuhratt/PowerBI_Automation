@@ -810,7 +810,7 @@ def _build_custom_chart(df: pd.DataFrame, spec: dict, display_labels: Optional[d
     agg = str((spec or {}).get("agg") or "sum").strip().lower()
     chart_type = str((spec or {}).get("type") or "bar").strip().lower()
 
-    if chart_type not in ("bar", "line", "doughnut"):
+    if chart_type not in ("bar", "line", "doughnut", "map"):
         raise ValueError(f"Unsupported chart type '{chart_type}'.")
     if agg not in ("sum", "avg", "count", "max"):
         raise ValueError(f"Unsupported aggregation '{agg}'.")
@@ -818,6 +818,10 @@ def _build_custom_chart(df: pd.DataFrame, spec: dict, display_labels: Optional[d
         raise ValueError(f"Invalid dimension column '{dim}'.")
     if metric != "__count__" and (metric not in cols or not pd.api.types.is_numeric_dtype(df[metric])):
         raise ValueError(f"Invalid numeric metric column '{metric}'.")
+
+    if chart_type == "map":
+        from geo_mapper import build_geo_map_payload
+        return build_geo_map_payload(df, dim, metric, agg, display_labels)
 
     dim_label = _humanize_col(dim, display_labels)
     if metric == "__count__" or agg == "count":
@@ -873,11 +877,15 @@ def build_analysis_payload(
     filename: str,
     domain_override: Optional[str] = None,
     source_csv_path: Optional[str] = None,
-    is_live_url: bool = False
+    is_live_url: bool = False,
+    session_id_override: Optional[str] = None,
+    prep_recipe: Optional[dict] = None,
+    raw_pre_prep_csv_override: Optional[str] = None,
+    prep_summary: Optional[dict] = None,
 ) -> dict:
     """Run semantic modeling, compute domain-specific KPIs/charts, and prepare session artifacts."""
     prune_old_sessions()
-    session_id = str(uuid.uuid4())
+    session_id = session_id_override or str(uuid.uuid4())
 
     csv_path_for_model = source_csv_path if (source_csv_path and (source_csv_path.startswith("http://") or source_csv_path.startswith("https://"))) else "cleaned_data.csv"
 
@@ -891,7 +899,7 @@ def build_analysis_payload(
     domain_key = model_gen.domain
     domain_info = model_gen.domain_info
     measures = model_gen.generate_dax_measures()
-    m_script = model_gen.generate_power_query_m()
+    m_script = model_gen.generate_power_query_m(prep_recipe=prep_recipe)
 
     # 2. Markdown Cheatsheet Content
     cheatsheet_lines = [
@@ -948,10 +956,14 @@ HOW TO USE IN POWER BI DESKTOP IN 60 SECONDS:
    - Open 'audit_log.json' to review data healing actions.
 """
 
-    # 6. Compute Domain-Specific KPIs & Interactive Schema
+    # 6. Compute Domain-Specific KPIs, Interactive Schema, Geo Profile & Data Prep Health
     display_labels = cleaner.audit_log.get("display_labels") or {}
     kpis, charts = _compute_domain_analytics(df, domain_key, display_labels)
     interactive_schema = _extract_interactive_schema(df, display_labels)
+    from geo_mapper import detect_geo_profile
+    from data_prep import profile_dataframe
+    geo_profile = detect_geo_profile(df, display_labels)
+    prep_profile = profile_dataframe(df, display_labels, geo_profile)
 
     # 7. Sample Table Records (up to 50 rows)
     preview_df = df.head(50).copy()
@@ -994,6 +1006,7 @@ HOW TO USE IN POWER BI DESKTOP IN 60 SECONDS:
     sessions.set(session_id, {
         "created_at": datetime.now().isoformat(),
         "cleaned_csv": cleaned_csv_str,
+        "raw_pre_prep_csv": raw_pre_prep_csv_override or cleaned_csv_str,
         "dax_content": dax_file_content,
         "m_script": m_script,
         "cheatsheet": cheatsheet_content,
@@ -1010,6 +1023,10 @@ HOW TO USE IN POWER BI DESKTOP IN 60 SECONDS:
         "domain_info": domain_info,
         "display_labels": display_labels,
         "interactive_schema": interactive_schema,
+        "geo_profile": geo_profile,
+        "prep_profile": prep_profile,
+        "prep_recipe": prep_recipe or {},
+        "prep_summary": prep_summary,
         "dax_measures": measures,
         "power_query_m": m_script,
         "table_columns": list(df.columns),
@@ -1037,6 +1054,10 @@ HOW TO USE IN POWER BI DESKTOP IN 60 SECONDS:
         "kpis": kpis,
         "charts": charts,
         "interactive_schema": interactive_schema,
+        "geo_profile": geo_profile,
+        "prep_profile": prep_profile,
+        "prep_recipe": prep_recipe or {},
+        "prep_summary": prep_summary,
         "audit_log": cleaner.audit_log,
         "anomalies": anomalies_list,
         "anomaly_summary": anomaly_summary_dict,
@@ -1587,6 +1608,10 @@ def get_session_payload(session_id: str):
         "charts": snap.get("charts", {}),
         "chart_overrides": snap.get("chart_overrides", {}),
         "interactive_schema": snap.get("interactive_schema", {}),
+        "geo_profile": snap.get("geo_profile", {"has_geo": False, "geo_columns": [], "default_scope": "world"}),
+        "prep_profile": snap.get("prep_profile", {}),
+        "prep_recipe": snap.get("prep_recipe", {}),
+        "prep_summary": snap.get("prep_summary"),
         "audit_log": audit_log,
         "anomalies": audit_log.get("anomalies", []),
         "anomaly_summary": audit_log.get("anomaly_summary", {"total_flags": 0, "critical_count": 0, "warning_count": 0, "info_count": 0, "has_critical": False}),
@@ -1700,6 +1725,250 @@ def query_session_analytics(session_id: str):
     }))
 
 
+@app.route("/api/session/<session_id>/prep", methods=["POST"])
+@require_auth
+def apply_session_prep(session_id: str):
+    """Apply user-confirmed Data Prep & Normalization recipe and rebuild BI artifacts + Power Query M."""
+    sess = sessions.get(session_id)
+    if not sess:
+        return jsonify({"success": False, "error": "Session expired or not found."}), 404
+
+    data = request.get_json(silent=True) or {}
+    recipe = data.get("recipe") if isinstance(data.get("recipe"), dict) else data
+
+    raw_csv = sess.get("raw_pre_prep_csv") or sess.get("cleaned_csv")
+    if not raw_csv:
+        return jsonify({"success": False, "error": "Session dataset is unavailable."}), 400
+
+    try:
+        base_df = pd.read_csv(io.StringIO(raw_csv))
+    except Exception as e:
+        return jsonify({"success": False, "error": f"Unable to reload dataset for prep: {e}"}), 500
+
+    from data_prep import apply_prep_recipe, profile_dataframe
+    from geo_mapper import detect_geo_profile
+
+    base_labels = dict(sess.get("display_labels") or (sess.get("audit_log") or {}).get("display_labels") or {})
+    before_geo = detect_geo_profile(base_df, base_labels)
+    before_prof = profile_dataframe(base_df, base_labels, before_geo)
+
+    prepped_df, new_labels, prep_summary = apply_prep_recipe(base_df, recipe, base_labels)
+    after_geo = detect_geo_profile(prepped_df, new_labels)
+    after_prof = profile_dataframe(prepped_df, new_labels, after_geo)
+
+    prep_summary["before_readiness_score"] = before_prof.get("readiness_score", 0)
+    prep_summary["after_readiness_score"] = after_prof.get("readiness_score", 0)
+
+    # Preserve existing audit_log metadata and attach prep_summary
+    cleaner_stub = SelfHealingCleaner(prepped_df, filename=sess.get("filename", "dataset.csv"))
+    existing_audit = dict(sess.get("audit_log") or {})
+    existing_audit["display_labels"] = new_labels
+    existing_audit["cleaned_row_count"] = int(len(prepped_df))
+    existing_audit["data_prep"] = prep_summary
+    cleaner_stub.audit_log = existing_audit
+
+    payload = build_analysis_payload(
+        cleaner_stub,
+        prepped_df,
+        sess.get("filename", "dataset.csv"),
+        domain_override=sess.get("domain_key") if sess.get("domain_key") != "generic" else None,
+        source_csv_path=sess.get("source_url"),
+        is_live_url=bool(sess.get("is_live_url")),
+        session_id_override=session_id,
+        prep_recipe=recipe,
+        raw_pre_prep_csv_override=raw_csv,
+        prep_summary=prep_summary,
+    )
+    return jsonify(payload)
+
+
+@app.route("/api/session/<session_id>/append", methods=["POST"])
+@require_auth
+def append_session_files(session_id: str):
+    """Stack (UNION) one or more additional .xlsx/.csv files onto the active session dataset."""
+    sess = sessions.get(session_id)
+    if not sess:
+        return jsonify({"success": False, "error": "Session expired or not found."}), 404
+
+    uploaded = request.files.getlist("files") or ([request.files["file"]] if "file" in request.files else [])
+    if not uploaded:
+        return jsonify({"success": False, "error": "Please select at least one .xlsx or .csv file to append."}), 400
+
+    try:
+        base_df = pd.read_csv(io.StringIO(sess["cleaned_csv"]))
+    except Exception as e:
+        return jsonify({"success": False, "error": f"Unable to reload session dataset: {e}"}), 500
+
+    base_filename = sess.get("filename", "base_dataset.csv")
+    extra_pairs = []
+    for f in uploaded:
+        if not f or not f.filename:
+            continue
+        ext = os.path.splitext(f.filename)[1].lower()
+        if ext not in (".xlsx", ".xls", ".csv"):
+            return jsonify({"success": False, "error": f"Unsupported file '{f.filename}'. Use .xlsx, .xls, or .csv."}), 400
+        buf = io.BytesIO(f.read())
+        c_extra = SelfHealingCleaner(buf, filename=f.filename)
+        df_extra = c_extra.clean()
+        extra_pairs.append((df_extra, f.filename))
+
+    if not extra_pairs:
+        return jsonify({"success": False, "error": "No valid files provided to append."}), 400
+
+    from data_prep import append_dataframes
+    combined_df = append_dataframes(
+        base_df,
+        [(fname, df_e) for df_e, fname in extra_pairs],
+        base_name=base_filename,
+    )
+    append_summary = {
+        "files_appended": len(extra_pairs),
+        "added_rows": int(len(combined_df) - len(base_df)),
+        "total_rows": int(len(combined_df)),
+    }
+
+    cleaner_stub = SelfHealingCleaner(combined_df, filename=base_filename)
+    existing_audit = dict(sess.get("audit_log") or {})
+    labels = dict(existing_audit.get("display_labels") or {})
+    labels["source_file"] = "Source File"
+    existing_audit["display_labels"] = labels
+    existing_audit["cleaned_row_count"] = int(len(combined_df))
+    existing_audit["appended_files"] = append_summary
+    cleaner_stub.audit_log = existing_audit
+
+    payload = build_analysis_payload(
+        cleaner_stub,
+        combined_df,
+        base_filename,
+        domain_override=None,
+        source_csv_path=sess.get("source_url"),
+        is_live_url=bool(sess.get("is_live_url")),
+        session_id_override=session_id,
+    )
+    payload["append_summary"] = append_summary
+    return jsonify(sanitize_for_json(payload))
+
+
+@app.route("/api/session/<session_id>/join-inspect", methods=["POST"])
+@require_auth
+def inspect_join_lookup(session_id: str):
+    """Inspect a secondary lookup file and return its columns + suggested join key pair."""
+    sess = sessions.get(session_id)
+    if not sess:
+        return jsonify({"success": False, "error": "Session expired or not found."}), 404
+
+    f = request.files.get("file")
+    if not f or not f.filename:
+        return jsonify({"success": False, "error": "Please select a lookup .xlsx or .csv file."}), 400
+
+    ext = os.path.splitext(f.filename)[1].lower()
+    if ext not in (".xlsx", ".xls", ".csv"):
+        return jsonify({"success": False, "error": "Unsupported file type. Use .xlsx, .xls, or .csv."}), 400
+
+    buf = io.BytesIO(f.read())
+    c_right = SelfHealingCleaner(buf, filename=f.filename)
+    right_df = c_right.clean()
+    right_labels = c_right.audit_log.get("display_labels") or {}
+
+    left_cols = list(sess.get("table_columns") or [])
+    right_cols = list(right_df.columns)
+
+    suggested_left = left_cols[0] if left_cols else ""
+    suggested_right = right_cols[0] if right_cols else ""
+    for lc in left_cols:
+        if lc in right_cols:
+            suggested_left = lc
+            suggested_right = lc
+            break
+
+    return jsonify(sanitize_for_json({
+        "success": True,
+        "right_filename": f.filename,
+        "right_rows": int(len(right_df)),
+        "right_columns": [
+            {"key": str(c), "label": _humanize_col(c, right_labels)}
+            for c in right_cols
+        ],
+        "suggested_left_key": suggested_left,
+        "suggested_right_key": suggested_right,
+    }))
+
+
+@app.route("/api/session/<session_id>/join", methods=["POST"])
+@require_auth
+def join_session_lookup(session_id: str):
+    """Left or Inner join a secondary lookup table (.xlsx/.csv) onto the active session dataset."""
+    sess = sessions.get(session_id)
+    if not sess:
+        return jsonify({"success": False, "error": "Session expired or not found."}), 404
+
+    f = request.files.get("file")
+    if not f or not f.filename:
+        return jsonify({"success": False, "error": "Please upload a lookup file to join."}), 400
+
+    left_key = (request.form.get("left_key") or "").strip()
+    right_key = (request.form.get("right_key") or "").strip()
+    how = (request.form.get("how") or "left").strip().lower()
+    if how not in ("left", "inner"):
+        how = "left"
+
+    ext = os.path.splitext(f.filename)[1].lower()
+    if ext not in (".xlsx", ".xls", ".csv"):
+        return jsonify({"success": False, "error": "Unsupported lookup file type. Use .xlsx, .xls, or .csv."}), 400
+
+    try:
+        left_df = pd.read_csv(io.StringIO(sess["cleaned_csv"]))
+    except Exception as e:
+        return jsonify({"success": False, "error": f"Unable to reload session dataset: {e}"}), 500
+
+    buf = io.BytesIO(f.read())
+    c_right = SelfHealingCleaner(buf, filename=f.filename)
+    right_df = c_right.clean()
+    right_labels = c_right.audit_log.get("display_labels") or {}
+
+    if not left_key or not right_key:
+        # Auto-pick common column if omitted
+        common = [c for c in left_df.columns if c in right_df.columns]
+        if common:
+            left_key = left_key or common[0]
+            right_key = right_key or common[0]
+        else:
+            return jsonify({"success": False, "error": "Please select both Left Key and Right Key columns."}), 400
+
+    from data_prep import join_lookup_dataframe
+    try:
+        joined_df, join_summary = join_lookup_dataframe(left_df, right_df, left_key, right_key, how=how)
+    except ValueError as ve:
+        return jsonify({"success": False, "error": str(ve)}), 400
+
+    join_summary["applied"] = True
+    join_summary["right_file"] = f.filename
+
+    base_filename = sess.get("filename", "dataset.csv")
+    cleaner_stub = SelfHealingCleaner(joined_df, filename=base_filename)
+    existing_audit = dict(sess.get("audit_log") or {})
+    labels = dict(existing_audit.get("display_labels") or {})
+    for col_added in join_summary.get("added_columns", []):
+        base_col = col_added[:-7] if col_added.endswith("_lookup") else col_added
+        labels[col_added] = right_labels.get(base_col, _humanize_col(col_added))
+    existing_audit["display_labels"] = labels
+    existing_audit["cleaned_row_count"] = int(len(joined_df))
+    existing_audit["lookup_join"] = join_summary
+    cleaner_stub.audit_log = existing_audit
+
+    payload = build_analysis_payload(
+        cleaner_stub,
+        joined_df,
+        base_filename,
+        domain_override=None,
+        source_csv_path=sess.get("source_url"),
+        is_live_url=bool(sess.get("is_live_url")),
+        session_id_override=session_id,
+    )
+    payload["join_summary"] = join_summary
+    return jsonify(sanitize_for_json(payload))
+
+
 def _build_session_snapshot_dict(sess: dict) -> dict:
     """Extract full session artifact & UI state into a storable report snapshot dict."""
     audit_log = sess.get("audit_log") or {}
@@ -1723,6 +1992,10 @@ def _build_session_snapshot_dict(sess: dict) -> dict:
         "domain_info": sess.get("domain_info", {}),
         "display_labels": sess.get("display_labels") or audit_log.get("display_labels") or {},
         "interactive_schema": sess.get("interactive_schema") or {},
+        "geo_profile": sess.get("geo_profile") or {"has_geo": False, "geo_columns": [], "default_scope": "world"},
+        "prep_profile": sess.get("prep_profile") or {},
+        "prep_recipe": sess.get("prep_recipe") or {},
+        "prep_summary": sess.get("prep_summary"),
         "dax_measures": sess.get("dax_measures", []),
         "table_columns": sess.get("table_columns", []),
         "table_records": sess.get("table_records", []),
@@ -1762,6 +2035,10 @@ def _snapshot_to_studio_response(snap: dict, report_meta: Optional[dict] = None,
         "charts": snap.get("charts", {}),
         "chart_overrides": snap.get("chart_overrides", {}),
         "interactive_schema": snap.get("interactive_schema", {}),
+        "geo_profile": snap.get("geo_profile", {"has_geo": False, "geo_columns": [], "default_scope": "world"}),
+        "prep_profile": snap.get("prep_profile", {}),
+        "prep_recipe": snap.get("prep_recipe", {}),
+        "prep_summary": snap.get("prep_summary"),
         "audit_log": audit_log,
         "anomalies": audit_log.get("anomalies", []),
         "anomaly_summary": audit_log.get("anomaly_summary", {"total_flags": 0, "critical_count": 0, "warning_count": 0, "info_count": 0, "has_critical": False}),
