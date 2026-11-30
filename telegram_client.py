@@ -578,7 +578,40 @@ def build_executive_digest_message(session_data: Dict[str, Any]) -> str:
         lines.append(f"🎯 <b>Pareto 80/20 Insight:</b> {cnt_a} Class A {escape_html(dim)} generate <b>{share_a}%</b> of total volume.")
         lines.append("")
 
-    lines.append("📎 <i>Attached: Interactive Executive Dashboard (open in any browser).</i>")
+    # 5. Data Prep & Geographic Map Readiness
+    prep = session_data.get("prep_profile") or {}
+    prep_summary = session_data.get("prep_summary") or {}
+    geo = session_data.get("geo_profile") or {}
+    merged_fixed = audit.get("merged_cells_repaired") or 0
+    if prep or geo.get("has_geo") or merged_fixed:
+        lines.append("🛠 <b>Data Prep &amp; Geo Readiness:</b>")
+        if prep:
+            score = prep.get("readiness_score", 100)
+            b_score = prep_summary.get("before_readiness_score")
+            a_score = prep_summary.get("after_readiness_score")
+            if b_score is not None and a_score is not None:
+                lines.append(f"• <b>BI Readiness:</b> {b_score}% → <b>{a_score}%</b>")
+            else:
+                lines.append(f"• <b>BI Readiness:</b> <b>{score}%</b>")
+            dup_cnt = prep.get("exact_duplicate_rows", prep.get("duplicate_row_count", 0)) or 0
+            merges = prep.get("suggested_merges") or []
+            if dup_cnt > 0 or merges:
+                notes = []
+                if dup_cnt > 0:
+                    notes.append(f"{dup_cnt} duplicate row(s)")
+                if merges:
+                    sample_m = merges[0]
+                    notes.append(f"{len(merges)} name cluster(s) (e.g. {escape_html(sample_m.get('canonical', ''))})")
+                lines.append(f"• <b>Normalization Tip:</b> {', '.join(notes)} — refine inside Mini App")
+        if merged_fixed:
+            lines.append(f"• <b>Excel Repair:</b> Unmerged &amp; forward-filled {int(merged_fixed)} cell(s)")
+        if geo.get("has_geo"):
+            scope_lbl = "🇺🇿 Uzbekistan" if geo.get("scope") == "uzbekistan" else "🌍 Global"
+            geo_cols = len(geo.get("geo_columns") or []) or 1
+            lines.append(f"• <b>🗺️ Geo Map Ready:</b> {scope_lbl} ({geo_cols} location column(s))")
+        lines.append("")
+
+    lines.append("📎 <i>Attached: Interactive Executive Dashboard (with offline Geo Map support).</i>")
     return "\n".join(lines)
 
 
@@ -748,7 +781,7 @@ def dispatch_executive_report(
                 if is_private_uid:
                     msg_markup = {
                         "inline_keyboard": [[
-                            {"text": "📊 Open Interactive Mini App", "web_app": {"url": f"{base_tg}?session={urllib.parse.quote(str(sid))}"}}
+                            {"text": "🛠 Open Data Prep & BI Mini App", "web_app": {"url": f"{base_tg}?session={urllib.parse.quote(str(sid))}"}}
                         ]]
                     }
 

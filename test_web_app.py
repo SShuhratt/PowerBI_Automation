@@ -1377,7 +1377,11 @@ def test_telegram_webapp_and_interactive_bot():
     # 5. Webhook /start + /demo + direct chat CSV upload trigger Mini App inline buttons
     from web_app import _tg_webhook_secret
     wh_headers = {"X-Telegram-Bot-Api-Secret-Token": _tg_webhook_secret()}
-    csv_bytes = b"order_id,order_date,category,units_sold,unit_price,status\n1,2026-11-01,Tech,4,250,Completed\n2,2026-11-02,Tech,2,150,Completed\n"
+    csv_bytes = (
+        "order_id,order_date,city,units_sold,unit_price,status\n"
+        "1,2026-11-01,Тошкент,4,250,Completed\n"
+        "2,2026-11-02,Toshkent,2,150,Completed\n"
+    ).encode("utf-8")
 
     with patch("telegram_client.get_default_telegram_config", return_value=(test_bot_token, "99887766")), \
          patch("telegram_client.send_telegram_message", return_value={"ok": True, "result": {"message_id": 11}}) as mock_msg, \
@@ -1407,6 +1411,9 @@ def test_telegram_webapp_and_interactive_bot():
         assert doc_json["handled"] == "document"
         doc_sid = doc_json["session_id"]
         assert mock_doc.called
+        digest_text = mock_msg.call_args.args[0]
+        assert "BI Readiness" in digest_text
+        assert "Geo Map Ready" in digest_text
         last_markup = mock_msg.call_args.kwargs.get("reply_markup") or {}
         assert f"?session={doc_sid}" in str(last_markup)
 

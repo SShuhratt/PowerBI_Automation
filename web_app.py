@@ -2554,7 +2554,7 @@ def telegram_webhook():
     if cmd == "/start":
         greeting = (
             "👋 <b>Welcome to AutoBI Studio &amp; Mini App!</b>\n\n"
-            "• Tap <b>Open AutoBI Mini App</b> below to browse dashboards, interactive slicers &amp; saved reports inside Telegram.\n"
+            "• Tap <b>Open AutoBI Mini App</b> below to inspect Data Readiness, normalize data, build Geo Maps &amp; explore interactive slicers inside Telegram.\n"
             "• Or drop any <code>.xlsx</code> / <code>.csv</code> spreadsheet directly in this chat for instant KPIs, CFO anomaly checks &amp; Power BI export."
         )
         markup = {"inline_keyboard": [[{"text": "🚀 Open AutoBI Mini App", "web_app": {"url": webapp_base}}]]} if ctype == "private" else None
@@ -2611,8 +2611,8 @@ def telegram_webhook():
     if cmd == "/help" and ctype == "private":
         help_msg = (
             "🤖 <b>AutoBI Studio Bot Commands</b>\n\n"
-            "• <b>Send any Excel/CSV file</b> → instant KPIs, CFO audit &amp; Power BI dashboard\n"
-            "• <code>/start</code> — Open the AutoBI Telegram Mini App\n"
+            "• <b>Send any Excel/CSV file</b> → Data Readiness score, KPIs, Geo Map detection &amp; Power BI dashboard\n"
+            "• <code>/start</code> — Open the AutoBI Telegram Mini App (Data Prep, Geo Maps, Append/Join)\n"
             "• <code>/demo sales|finance|crm|inventory</code> — Run an instant sample analysis\n"
             "• <code>/reports</code> — Open your encrypted Saved Reports"
         )
