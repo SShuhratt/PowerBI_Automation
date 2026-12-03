@@ -538,10 +538,11 @@
           ctx.stroke();
         }
 
+        var compact = width < 440;
         var cx = width * 0.5;
-        var cy = height * 0.52;
-        var rxOrbit = Math.min(width * 0.34, 210);
-        var ryOrbit = Math.min(height * 0.26, 108);
+        var cy = height * (compact ? 0.54 : 0.52);
+        var rxOrbit = compact ? Math.min(width * 0.29, 118) : Math.min(width * 0.34, 210);
+        var ryOrbit = compact ? Math.min(height * 0.25, 76) : Math.min(height * 0.26, 108);
 
         // Faint isometric orbital ring
         ctx.strokeStyle = pal.cardBorder;
@@ -564,7 +565,7 @@
             x: nx,
             y: ny,
             depth: depth,
-            scale: 0.88 + (depth + 1) * 0.1
+            scale: (compact ? 0.78 : 0.88) + (depth + 1) * (compact ? 0.07 : 0.1)
           });
         }
 
@@ -601,7 +602,7 @@
         for (var r = 0; r < renderList.length; r++) {
           var item = renderList[r];
           if (item.type === "center") {
-            drawIsoCylinderStack(ctx, cx, cy - 4, 48, 16, 17, 3, {
+            drawIsoCylinderStack(ctx, cx, cy - 4, compact ? 36 : 48, compact ? 13 : 16, compact ? 14 : 17, 3, {
               left: isLightMode() ? "#1D4ED8" : "#0284C7",
               front: pal.blue,
               right: isLightMode() ? "#1E40AF" : "#0369A1",
@@ -613,9 +614,9 @@
 
             // Central Fact label pill
             var factText = t("schema_hud_fact", "Fact_Model ★");
-            ctx.font = "700 11.5px Inter, system-ui, sans-serif";
-            var fw = ctx.measureText(factText).width + 20;
-            drawRoundedRect(ctx, cx - fw / 2, cy - 52, fw, 24, 12);
+            ctx.font = "700 " + (compact ? "10.5px" : "11.5px") + " Inter, system-ui, sans-serif";
+            var fw = ctx.measureText(factText).width + (compact ? 16 : 20);
+            drawRoundedRect(ctx, cx - fw / 2, cy - (compact ? 44 : 52), fw, compact ? 22 : 24, 11);
             ctx.fillStyle = pal.cardBg;
             ctx.fill();
             ctx.strokeStyle = pal.accent;
@@ -624,13 +625,13 @@
             ctx.fillStyle = pal.text;
             ctx.textAlign = "center";
             ctx.textBaseline = "middle";
-            ctx.fillText(factText, cx, cy - 40);
+            ctx.fillText(factText, cx, cy - (compact ? 33 : 40));
           } else {
             var dn = item.node;
-            var cw = 112 * dn.scale;
-            var ch = 50 * dn.scale;
-            var x0 = dn.x - cw / 2;
-            var y0 = dn.y - ch / 2;
+            var cw = (compact ? 104 : 112) * dn.scale;
+            var ch = (compact ? 48 : 50) * dn.scale;
+            var x0 = clamp(dn.x - cw / 2, 8, width - cw - 8);
+            var y0 = clamp(dn.y - ch / 2, 10, height - ch - 10);
             var hi = dn.dim.stage === activeStage;
 
             // Isometric 3D bottom thickness lip on schema card
@@ -824,30 +825,31 @@
         ctx.fillRect(0, 0, width, height);
 
         // Floor baseline & subtle percentage guide lines
-        var padX = 44;
-        var baseY = height - 42;
-        var maxH = height - 104;
+        var narrowDom = width < 440;
+        var padX = narrowDom ? 34 : 44;
+        var baseY = height - (narrowDom ? 34 : 42);
+        var maxH = height - (narrowDom ? 88 : 104);
 
         ctx.strokeStyle = pal.grid;
         ctx.lineWidth = 1;
         for (var g = 0; g <= 4; g++) {
           var gy = baseY - (maxH * g) / 4;
           ctx.beginPath();
-          ctx.moveTo(padX - 10, gy);
-          ctx.lineTo(width - padX + 10, gy);
+          ctx.moveTo(padX - 8, gy);
+          ctx.lineTo(width - padX + 14, gy);
           ctx.stroke();
 
           ctx.fillStyle = pal.muted;
-          ctx.font = "600 9.5px Inter, sans-serif";
+          ctx.font = "600 " + (narrowDom ? "8.5px" : "9.5px") + " Inter, sans-serif";
           ctx.textAlign = "right";
           ctx.textBaseline = "middle";
-          ctx.fillText(g * 25 + "%", padX - 14, gy);
+          ctx.fillText(g * 25 + "%", padX - 10, gy);
         }
 
         // Draw 5 paired isometric comparison bars (Prev Period vs Current Period)
         var usableW = width - padX * 2;
         var slotW = usableW / 5;
-        var barW = Math.min(20, Math.max(12, slotW * 0.24));
+        var barW = narrowDom ? Math.min(14, Math.max(8, slotW * 0.24)) : Math.min(20, Math.max(12, slotW * 0.24));
         var trendPts = [];
 
         for (var b = 0; b < 5; b++) {
@@ -885,17 +887,17 @@
 
           // Category X-axis label
           ctx.fillStyle = pal.muted;
-          ctx.font = "600 11px Inter, sans-serif";
+          ctx.font = "600 " + (narrowDom ? "9.5px" : "11px") + " Inter, sans-serif";
           ctx.textAlign = "center";
           ctx.textBaseline = "top";
-          ctx.fillText(cfg.labels[b], cx, baseY + 11);
+          ctx.fillText(cfg.labels[b], cx, baseY + 10);
 
           // Percentage comparison badge above bar pair
           var badgeTxt = cfg.deltas[b];
-          ctx.font = "700 10px Inter, sans-serif";
-          var bw = ctx.measureText(badgeTxt).width + 12;
-          var badgeY = baseY - Math.max(prevH, currH) - 32;
-          drawRoundedRect(ctx, cx - bw / 2, badgeY, bw, 18, 9);
+          ctx.font = "700 " + (narrowDom ? "8.5px" : "10px") + " Inter, sans-serif";
+          var bw = ctx.measureText(badgeTxt).width + (narrowDom ? 8 : 12);
+          var badgeY = baseY - Math.max(prevH, currH) - (narrowDom ? 26 : 32);
+          drawRoundedRect(ctx, cx - bw / 2, badgeY, bw, narrowDom ? 16 : 18, 8);
           ctx.fillStyle = positive ? pal.tealSoft : pal.accentSoft;
           ctx.fill();
           ctx.fillStyle = positive ? pal.teal : pal.accent;
@@ -1149,6 +1151,92 @@
           if (demoTabs.length) loadPublicDemo(activeDemoDomain);
         }, 40);
       });
+    }
+
+    // Mobile Pricing Horizontal Carousel Sync (scroll-snap + accessible markers)
+    var pricingTrack = document.getElementById("pricingTrack");
+    var pricingMarkers = document.querySelectorAll(".pricing-marker-btn[data-plan-idx]");
+    var pricingStatus = document.getElementById("pricingCarouselStatus");
+    if (pricingTrack && pricingMarkers.length) {
+      var pricingCards = pricingTrack.querySelectorAll(".pricing-card");
+      var pendingTargetIdx = null;
+      var activePricingIdx = 0;
+      var rafScheduled = false;
+      var settleFallbackTimer = null;
+
+      function getNearestCardIndex() {
+        var center = pricingTrack.scrollLeft + pricingTrack.clientWidth / 2;
+        var bestIdx = 0;
+        var bestDist = Infinity;
+        for (var idx = 0; idx < pricingCards.length; idx++) {
+          var card = pricingCards[idx];
+          var cardCenter = card.offsetLeft + card.offsetWidth / 2;
+          var dist = Math.abs(cardCenter - center);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestIdx = idx;
+          }
+        }
+        return bestIdx;
+      }
+
+      function syncPricingMarker(idx) {
+        if (idx === activePricingIdx) return;
+        activePricingIdx = idx;
+        for (var m = 0; m < pricingMarkers.length; m++) {
+          pricingMarkers[m].setAttribute("aria-current", m === idx ? "true" : "false");
+        }
+      }
+
+      function announceSettledPlan() {
+        var settledIdx = getNearestCardIndex();
+        pendingTargetIdx = null;
+        syncPricingMarker(settledIdx);
+        if (pricingStatus && pricingCards.length) {
+          var cardTitle = pricingMarkers[settledIdx] ? pricingMarkers[settledIdx].textContent : "";
+          pricingStatus.textContent = cardTitle + " (" + (settledIdx + 1) + " of " + pricingCards.length + ")";
+        }
+      }
+
+      for (var pIdx = 0; pIdx < pricingMarkers.length; pIdx++) {
+        pricingMarkers[pIdx].addEventListener("click", function () {
+          var idx = parseInt(this.getAttribute("data-plan-idx") || "0", 10);
+          var card = pricingCards[idx];
+          if (!card) return;
+          pendingTargetIdx = idx;
+          syncPricingMarker(idx);
+          var leftPos = Math.max(0, card.offsetLeft - (pricingTrack.clientWidth - card.offsetWidth) / 2);
+          pricingTrack.scrollTo({
+            left: leftPos,
+            behavior: REDUCED_MOTION ? "auto" : "smooth"
+          });
+        });
+      }
+
+      pricingTrack.addEventListener("scroll", function () {
+        if (pendingTargetIdx === null && !rafScheduled) {
+          rafScheduled = true;
+          requestAnimationFrame(function () {
+            rafScheduled = false;
+            if (pendingTargetIdx === null) {
+              syncPricingMarker(getNearestCardIndex());
+            }
+          });
+        }
+        if (!("onscrollend" in window)) {
+          clearTimeout(settleFallbackTimer);
+          settleFallbackTimer = setTimeout(announceSettledPlan, 140);
+        }
+      }, { passive: true });
+
+      if ("onscrollend" in window) {
+        pricingTrack.addEventListener("scrollend", announceSettledPlan);
+      }
+
+      // Default mobile initial view: start cleanly on Starter (0) or keep Pro centered only if user scrolls
+      if (pricingTrack.scrollWidth > pricingTrack.clientWidth + 8) {
+        syncPricingMarker(getNearestCardIndex());
+      }
     }
   }
 

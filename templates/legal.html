@@ -24,7 +24,7 @@
             <a href="{{ url_for('index', lang=lang) }}" class="brand-group legal-brand-link">
                 <img src="{{ url_for('static', filename='img/icon-192.png') }}" alt="AutoBI Studio" class="brand-logo-img" width="44" height="44">
                 <div class="brand-meta">
-                    <h1>AutoBI Studio</h1>
+                    <h1>AutoBI<span class="brand-word-secondary"> Studio</span></h1>
                     <p>{{ legal_ui.brand_tagline }}</p>
                 </div>
             </a>
@@ -38,7 +38,7 @@
                     <a href="{{ url_for('privacy_policy' if doc_type == 'privacy' else 'terms_of_service', lang=code) }}" class="lang-btn {% if lang == code %}active{% endif %}" data-lang="{{ code }}">{{ code.upper() }}</a>
                     {% endfor %}
                 </div>
-                <a href="{{ url_for('studio', lang=lang) }}" class="btn btn-secondary" style="padding: 6px 14px; font-size: 12px; text-decoration: none;">
+                <a href="{{ url_for('studio', lang=lang) }}" class="btn btn-secondary header-legal-back" style="text-decoration: none;">
                     {{ legal_ui.back_to_studio }}
                 </a>
             </div>

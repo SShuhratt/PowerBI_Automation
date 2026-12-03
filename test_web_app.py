@@ -91,7 +91,17 @@ def test_index_route():
     # Landing page Phase 1: zero-login live demo sandbox & pricing tiers
     assert b"publicDemoChart1" in res.data
     assert b"pricing" in res.data
+    assert b"pricing-carousel-nav" in res.data
+    assert b"pricingTrack" in res.data
+    assert b"header-studio-cta" in res.data
     assert b"$19" in res.data and b"$59" in res.data
+
+    # Verify responsive CSS cascade: consolidated mobile media queries must appear AFTER desktop .pricing-grid/.demo-kpi-strip
+    css_text = client.get("/static/css/style.css").data.decode("utf-8")
+    desktop_pricing_pos = css_text.find(".pricing-grid {")
+    mobile_cascade_pos = css_text.find("CONSOLIDATED MOBILE & TABLET RESPONSIVE LAYOUT")
+    assert desktop_pricing_pos != -1 and mobile_cascade_pos > desktop_pricing_pos
+    assert "scroll-snap-type: x mandatory" in css_text[mobile_cascade_pos:]
 
     # Public read-only demo API works without authentication and blocks invalid domains
     pub_sales = client.get("/api/public-demo/sales")

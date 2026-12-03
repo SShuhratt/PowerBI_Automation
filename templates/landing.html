@@ -26,7 +26,7 @@
             <a href="{{ url_for('index') }}" class="brand-group legal-brand-link">
                 <img src="{{ url_for('static', filename='img/icon-192.png') }}" alt="AutoBI Studio" class="brand-logo-img" width="44" height="44">
                 <div class="brand-meta">
-                    <h1>AutoBI Studio</h1>
+                    <h1>AutoBI<span class="brand-word-secondary"> Studio</span></h1>
                     <p data-i18n="brand_tagline">Multi-Domain Self-Healing Spreadsheet to Power BI Engine</p>
                 </div>
             </a>
@@ -50,7 +50,7 @@
                     <button type="button" class="lang-btn" data-lang="uz" aria-pressed="false">UZ</button>
                 </div>
 
-                <a href="{{ url_for('studio') }}" class="btn btn-primary" style="padding: 8px 16px; font-size: 13px;" data-i18n="nav_launch_studio">
+                <a href="{{ url_for('studio') }}" class="btn btn-primary header-studio-cta" data-i18n="nav_launch_studio">
                     Open Studio →
                 </a>
             </div>
@@ -429,9 +429,15 @@
                 </div>
             </div>
 
-            <div class="pricing-grid">
+            <nav class="pricing-carousel-nav" aria-label="Choose a pricing plan">
+                <button type="button" class="pricing-marker-btn" data-plan-idx="0" aria-current="true" data-i18n="tier1_name">Starter</button>
+                <button type="button" class="pricing-marker-btn featured-marker" data-plan-idx="1" aria-current="false" data-i18n="tier2_name">Pro</button>
+                <button type="button" class="pricing-marker-btn" data-plan-idx="2" aria-current="false" data-i18n="tier3_name">Business</button>
+            </nav>
+
+            <div id="pricingTrack" class="pricing-grid" tabindex="0" role="region" aria-roledescription="carousel" aria-label="Pricing plans">
                 <!-- Starter -->
-                <article class="pricing-card">
+                <article class="pricing-card" role="group" aria-roledescription="slide" aria-label="1 of 3">
                     <div class="pricing-tier-head">
                         <h3 data-i18n="tier1_name">Starter</h3>
                         <p data-i18n="tier1_desc">Instant spreadsheet cleanup and native Power BI exports.</p>
@@ -450,7 +456,7 @@
                 </article>
 
                 <!-- Pro -->
-                <article class="pricing-card featured">
+                <article class="pricing-card featured" role="group" aria-roledescription="slide" aria-label="2 of 3">
                     <div class="pricing-badge" data-i18n="tier2_badge">MOST POPULAR</div>
                     <div class="pricing-tier-head">
                         <h3 data-i18n="tier2_name">Pro</h3>
@@ -470,7 +476,7 @@
                 </article>
 
                 <!-- Business -->
-                <article class="pricing-card">
+                <article class="pricing-card" role="group" aria-roledescription="slide" aria-label="3 of 3">
                     <div class="pricing-tier-head">
                         <h3 data-i18n="tier3_name">Business</h3>
                         <p data-i18n="tier3_desc">Hands-free executive reporting &amp; live DB pipelines.</p>
@@ -488,6 +494,7 @@
                     <a href="{{ url_for('studio') }}" class="btn btn-emerald pricing-cta" data-i18n="tier3_cta">Request Business Access →</a>
                 </article>
             </div>
+            <p id="pricingCarouselStatus" class="visually-hidden" role="status" aria-live="polite"></p>
         </section>
 
         <!-- Zero-Persistence Security Banner -->
