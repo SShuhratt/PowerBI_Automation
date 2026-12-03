@@ -10,6 +10,8 @@ document.addEventListener('DOMContentLoaded', () => {
     if (i18n) {
         i18n.applyTranslations();
         document.querySelectorAll('.lang-btn[data-lang]').forEach((btn) => {
+            if (btn.dataset.langBound === '1') return;
+            btn.dataset.langBound = '1';
             btn.addEventListener('click', () => {
                 i18n.setLang(btn.getAttribute('data-lang'));
             });
@@ -393,7 +395,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (json.success) {
                 renderResults(json);
             }
-        } catch (_) {}
+        } catch (_) { }
         finally {
             hideLoading();
         }
@@ -623,7 +625,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (!res.ok) return;
             const json = await res.json();
             applyScheduleUiState(json.schedule);
-        } catch (_) {}
+        } catch (_) { }
     }
 
     function showTgStatus(htmlMsg, isOk) {
@@ -1338,7 +1340,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     total: json.total_row_count
                 });
             }
-        } catch (_) {}
+        } catch (_) { }
     }
 
     function setupInteractiveControls(data) {
@@ -1592,9 +1594,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 `${(prof.row_count || 0).toLocaleString()} ${t('prep_rows')}`,
                 `${prof.column_count || cols.length} ${t('prep_cols')}`,
             ];
-            const dupCnt = prof.exact_duplicate_rows || prof.duplicate_row_count || 0;
-            if (dupCnt > 0) {
-                parts.push(`⚠️ ${dupCnt} ${t('prep_dups')}`);
+            if (prof.duplicate_row_count > 0) {
+                parts.push(`⚠️ ${prof.duplicate_row_count} ${t('prep_dups')}`);
             }
             if (audit.merged_cells_repaired > 0) {
                 parts.push(`🧩 ${audit.merged_cells_repaired} ${t('prep_merged_fixed')}`);
@@ -1605,9 +1606,8 @@ document.addEventListener('DOMContentLoaded', () => {
             pillsEl.textContent = parts.join('  ·  ');
         }
 
-        const dupCntTotal = prof.exact_duplicate_rows || prof.duplicate_row_count || 0;
         if (dupPill) {
-            dupPill.textContent = `${dupCntTotal} ${t('prep_dups')}`;
+            dupPill.textContent = `${prof.duplicate_row_count || 0} ${t('prep_dups')}`;
         }
 
         if (dedupKey) {
@@ -1620,7 +1620,7 @@ document.addEventListener('DOMContentLoaded', () => {
             });
         }
         if (dedupMode) {
-            dedupMode.value = (dupCntTotal > 0) ? 'exact_rows' : 'none';
+            dedupMode.value = (prof.duplicate_row_count > 0) ? 'exact_rows' : 'none';
             const syncDedupUi = () => {
                 const isKey = dedupMode.value === 'by_key';
                 if (dedupKey) dedupKey.style.display = isKey ? 'inline-block' : 'none';
@@ -1636,12 +1636,11 @@ document.addEventListener('DOMContentLoaded', () => {
             if (merges.length > 0) {
                 mergesWrap.style.display = 'block';
                 merges.forEach((m, idx) => {
-                    const colLbl = m.column_label || m.col_label || m.column || m.col || '';
                     const chip = document.createElement('label');
                     chip.className = 'prep-merge-chip';
                     chip.innerHTML = `
                         <input type="checkbox" class="prep-merge-cb" data-idx="${idx}" checked>
-                        <span><strong>${escapeHtml(colLbl)}</strong>: ${escapeHtml((m.variants || []).join(', '))} → <span class="merge-canon">${escapeHtml(m.canonical)}</span></span>
+                        <span><strong>${escapeHtml(m.col_label || m.col)}</strong>: ${escapeHtml((m.variants || []).join(', '))} → <span class="merge-canon">${escapeHtml(m.canonical)}</span></span>
                     `;
                     mergesList.appendChild(chip);
                 });
@@ -1669,9 +1668,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (c.geo_role) {
                     badges.push(`<span class="prep-tag tag-geo">🗺️ ${escapeHtml(c.geo_role)}</span>`);
                 }
-                const cType = c.dtype || c.inferred_type || 'text';
-                const isNum = cType === 'number' || cType === 'integer' || cType === 'numeric';
-                const isText = cType === 'text';
+                const isNum = c.inferred_type === 'numeric';
+                const isText = c.inferred_type === 'text';
 
                 tr.innerHTML = `
                     <td style="text-align:center;"><input type="checkbox" class="prep-drop-cb" title="Drop column"></td>
@@ -1682,9 +1680,9 @@ document.addEventListener('DOMContentLoaded', () => {
                     <td><div class="prep-tags-wrap">${badges.join('')}</div></td>
                     <td>
                         <select class="cb-select prep-type-sel">
-                            <option value="">Auto (${escapeHtml(cType)})</option>
+                            <option value="">Auto (${escapeHtml(c.inferred_type)})</option>
                             <option value="text">Text</option>
-                            <option value="number">Number</option>
+                            <option value="numeric">Number</option>
                             <option value="integer">Integer</option>
                             <option value="date">Date</option>
                         </select>
@@ -1755,10 +1753,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (mergesList) {
                     mergesList.querySelectorAll('.prep-merge-cb:checked').forEach(cb => {
                         const m = merges[parseInt(cb.getAttribute('data-idx'), 10)];
-                        const colKey = m && (m.column || m.col);
-                        if (colKey && m.canonical && Array.isArray(m.variants)) {
-                            if (!valueMerges[colKey]) valueMerges[colKey] = {};
-                            m.variants.forEach(v => { valueMerges[colKey][v] = m.canonical; });
+                        if (m && m.col && m.canonical && Array.isArray(m.variants)) {
+                            if (!valueMerges[m.col]) valueMerges[m.col] = {};
+                            m.variants.forEach(v => { valueMerges[m.col][v] = m.canonical; });
                         }
                     });
                 }
@@ -1981,7 +1978,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 card.querySelector('.sr-del').onclick = () => deleteSavedReport(r.report_id);
                 myReportsGrid.appendChild(card);
             });
-        } catch (_) {}
+        } catch (_) { }
     }
 
     async function openSavedReport(reportId) {
@@ -2052,7 +2049,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (currentReportId === reportId) currentReportId = null;
                 loadSavedReports();
             }
-        } catch (_) {}
+        } catch (_) { }
     }
 
     if (refreshFileInput) {

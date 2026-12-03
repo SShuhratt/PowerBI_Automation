@@ -1519,6 +1519,23 @@
         });
     }
 
+    function bindLangButtons() {
+        document.querySelectorAll('button.lang-btn[data-lang]').forEach((btn) => {
+            if (btn.dataset.langBound === '1') return;
+            btn.dataset.langBound = '1';
+            btn.addEventListener('click', () => {
+                setLang(btn.getAttribute('data-lang'));
+            });
+        });
+        applyTranslations();
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', bindLangButtons);
+    } else {
+        bindLangButtons();
+    }
+
     window.autobiI18n = {
         getLang: () => currentLang,
         setLang,

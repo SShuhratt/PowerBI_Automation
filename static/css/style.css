@@ -3916,6 +3916,58 @@ body.tg-webapp-mode .site-footer {
     min-width: 0;
     width: 100%;
   }
+
+  /* Studio & Telegram Mini App Upload Flow Mobile Polish */
+  .upload-mode-tabs,
+  .demo-pills {
+    flex-wrap: nowrap !important;
+    justify-content: flex-start;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+    padding-bottom: 4px;
+    width: 100%;
+  }
+
+  .upload-mode-tabs::-webkit-scrollbar,
+  .demo-pills::-webkit-scrollbar {
+    display: none;
+  }
+
+  .upload-mode-tabs .tab-btn,
+  .demo-pill-btn {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  .enterprise-trust-banner {
+    padding: 12px 14px;
+    margin-bottom: 18px;
+  }
+
+  .trust-guarantee-text {
+    font-size: 12.5px;
+    margin-bottom: 8px;
+  }
+
+  .trust-chips {
+    gap: 6px;
+  }
+
+  body.tg-webapp-mode .app-container {
+    padding: 8px 12px calc(24px + env(safe-area-inset-bottom, 0px));
+  }
+
+  body.tg-webapp-mode .enterprise-trust-banner {
+    padding: 10px 12px;
+    margin-bottom: 14px;
+  }
+
+  body.tg-webapp-mode .trust-guarantee-text,
+  body.tg-webapp-mode .trust-chips {
+    display: none;
+  }
 }
 
 @media (max-width: 768px) and (prefers-reduced-motion: no-preference) {
@@ -3927,6 +3979,11 @@ body.tg-webapp-mode .site-footer {
 @media (max-width: 480px) {
   .brand-word-secondary {
     display: none;
+  }
+
+  .header-studio-cta {
+    padding: 5px 8px;
+    font-size: 11px;
   }
 
   .hud-hint {
@@ -3986,6 +4043,16 @@ body.tg-webapp-mode .site-footer {
 
   .dropzone {
     padding: 24px 14px;
+  }
+
+  .dropzone-actions {
+    width: 100%;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .dropzone-actions .btn {
+    width: 100%;
   }
 
   .auth-modal-card {

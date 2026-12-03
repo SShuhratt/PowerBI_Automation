@@ -103,6 +103,15 @@ def test_index_route():
     assert desktop_pricing_pos != -1 and mobile_cascade_pos > desktop_pricing_pos
     assert "scroll-snap-type: x mandatory" in css_text[mobile_cascade_pos:]
 
+    # Verify i18n.js self-binds .lang-btn[data-lang] for landing website navbar (without needing app.js)
+    i18n_js = client.get("/static/js/i18n.js").data.decode("utf-8")
+    assert "bindLangButtons" in i18n_js
+    assert "button.lang-btn[data-lang]" in i18n_js
+
+    # Verify /tg-app and /studio expose action-buttons hook for compact mobile styling
+    assert b'class="action-buttons"' in studio_res.data
+    assert b'class="action-buttons"' in client.get("/tg-app").data
+
     # Public read-only demo API works without authentication and blocks invalid domains
     pub_sales = client.get("/api/public-demo/sales")
     assert pub_sales.status_code == 200
