@@ -1632,6 +1632,172 @@ def test_multi_file_append_and_lookup_join():
     print("[PASS] test_multi_file_append_and_lookup_join (Multi-file UNION append & Lookup Table Left Join)")
 
 
+def test_admin_dashboard_rbac_and_analytics():
+    """Verify /admin RBAC, user/subscriber listing, and segmented feature/section/page analytics filters."""
+    import uuid
+    from growth_store import growth_store
+
+    client = app.test_client()
+
+    # 1. Non-admin registered user must receive 403 on /api/admin/*
+    user_email = f"nonadmin_{uuid.uuid4().hex[:8]}@autobi.uz"
+    reg = client.post("/api/auth/register", json={"email": user_email, "password": "Password123!", "full_name": "Regular User"})
+    assert reg.status_code == 200
+    assert client.get("/api/admin/overview").status_code == 403
+    assert client.get("/api/admin/payments").status_code == 403
+    assert client.get("/api/admin/users").status_code == 403
+    assert client.get("/api/admin/interactions").status_code == 403
+    assert client.get("/api/admin/emails").status_code == 403
+
+    # 2. Unauthenticated client gets 401 on /api/admin/overview and sign-in gate on /admin
+    client.post("/api/auth/logout")
+    assert client.get("/api/admin/overview").status_code == 401
+    gate_html = client.get("/admin").data.decode("utf-8")
+    assert "adminLoginForm" in gate_html
+
+    # 3. Record anonymous & authenticated interactions across pages/sections/features
+    growth_store.record_event("vis_anon_1", "section_view", "/", "pricing", "section_pricing", email=None)
+    growth_store.record_event("vis_user_1", "feature_use", "/studio", "data_prep", "apply_prep_click", email=user_email)
+
+    # 4. Admin (via workspace key) gets full access + accurate filtering
+    ov = client.get("/api/admin/overview?range=all", headers=AUTH_HEADERS)
+    assert ov.status_code == 200
+    ov_json = ov.get_json()
+    assert ov_json["success"] is True
+    assert ov_json["kpis"]["total_users"] >= 1
+    assert ov_json["kpis"]["total_events"] >= 2
+
+    inter_anon = client.get("/api/admin/interactions?range=all&segment=anonymous&section=pricing", headers=AUTH_HEADERS)
+    assert inter_anon.status_code == 200
+    anon_json = inter_anon.get_json()
+    assert all(ev["user_segment"] == "anonymous" and ev["section"] == "pricing" for ev in anon_json["events"])
+
+    inter_prep = client.get("/api/admin/interactions?range=all&page=/studio&feature=apply_prep_click", headers=AUTH_HEADERS)
+    assert inter_prep.status_code == 200
+    prep_json = inter_prep.get_json()
+    assert len(prep_json["events"]) >= 1
+    assert prep_json["events"][0]["feature"] == "apply_prep_click"
+
+    # Admin HTML renders full console when authenticated as admin
+    admin_html = client.get("/admin", headers=AUTH_HEADERS).data.decode("utf-8")
+    assert "admTabOverview" in admin_html
+    assert "admTabPayments" in admin_html
+    assert "admTabEmails" in admin_html
+
+    print("[PASS] test_admin_dashboard_rbac_and_analytics (RBAC 401/403, KPIs & segmented filters)")
+
+
+def test_payments_and_email_notifications():
+    """Verify welcome email on registration, payment thank-you email, and idempotent renewal reminders."""
+    import os
+    import time
+    import uuid
+    from growth_store import growth_store
+    from email_service import process_renewal_reminders
+
+    os.environ["AUTOBI_SYNC_EMAILS"] = "1"
+    client = app.test_client()
+
+    cust_email = f"payer_{uuid.uuid4().hex[:8]}@company.uz"
+    reg = client.post("/api/auth/register", json={"email": cust_email, "password": "StrongPassword!9", "full_name": "Dilshod"})
+    assert reg.status_code == 200
+
+    # 1. Welcome email logged automatically
+    logs_after_reg = growth_store.list_email_logs(email_type="welcome")
+    assert any(l["email"] == cust_email for l in logs_after_reg)
+
+    # Clear non-admin cookie so AUTH_HEADERS authenticates as admin
+    client.post("/api/auth/logout")
+
+    # 2. Admin records payment -> upgrades subscription + logs payment_thanks email
+    pay_res = client.post(
+        "/api/admin/payments",
+        json={"email": cust_email, "plan": "pro", "amount_usd": 19.0, "provider": "payme", "period_months": 1, "send_email": True},
+        headers=AUTH_HEADERS,
+    )
+    assert pay_res.status_code == 200
+    pay_json = pay_res.get_json()
+    assert pay_json["success"] is True
+    assert pay_json["subscription"]["status"] == "active"
+    assert pay_json["subscription"]["plan"] == "pro"
+
+    thanks_logs = growth_store.list_email_logs(email_type="payment_thanks")
+    assert any(l["email"] == cust_email for l in thanks_logs)
+
+    # 3. Renewal reminders trigger for 3d remaining and stay idempotent on second run
+    now = time.time()
+    growth_store.upsert_subscription(
+        email=cust_email,
+        plan="pro",
+        status="active",
+        current_period_end_override=now + 2.5 * 86400,
+        full_name="Dilshod",
+        lang="uz",
+        now=now,
+    )
+    run1 = process_renewal_reminders(now=now)
+    assert run1["sent"] >= 1
+    assert any(l["email"] == cust_email and l["email_type"] == "renewal_3d" for l in growth_store.list_email_logs(email_type="renewal_3d"))
+
+    run2 = process_renewal_reminders(now=now)
+    assert run2["stages"].get("3d", 0) == 0
+
+    print("[PASS] test_payments_and_email_notifications (Welcome, payment thank-you & idempotent 3d renewal reminder)")
+
+
+def test_realtime_events_and_exit_intent_trial():
+    """Verify real-time event tracking, landing dialog markup, and 1-month no-card free trial activation."""
+    import os
+    import uuid
+
+    os.environ["AUTOBI_SYNC_EMAILS"] = "1"
+    client = app.test_client()
+
+    # 1. Landing page includes native exitTrialDialog + telemetry.js
+    landing_html = client.get("/").data.decode("utf-8")
+    assert 'id="exitTrialDialog"' in landing_html
+    assert "telemetry.js" in landing_html
+    assert "No credit card required" in landing_html
+
+    # 2. Anonymous visitor tracks pricing interest + exit intent shown
+    vid = f"vid_{uuid.uuid4().hex[:8]}"
+    ev1 = client.post("/api/events/track", json={"visitor_id": vid, "event_type": "pricing_interest", "page": "/", "section": "pricing", "feature": "pricing_dwell"})
+    assert ev1.status_code == 200 and ev1.get_json()["recorded"] == 1
+    ev2 = client.post("/api/events/track", json={"visitor_id": vid, "event_type": "exit_intent_shown", "page": "/", "section": "pricing", "feature": "exit_intent_trial_1m"})
+    assert ev2.status_code == 200
+
+    # 3. Anonymous visitor checks eligibility -> eligible=True
+    elig = client.get("/api/trial/eligibility")
+    assert elig.status_code == 200
+    assert elig.get_json()["eligible"] is True
+
+    # 4. Activate 1-month free Pro trial (creates account + no card + auto_renew=False + email logged)
+    trial_email = f"trial_{uuid.uuid4().hex[:8]}@company.uz"
+    act = client.post("/api/trial/activate", json={
+        "visitor_id": vid,
+        "full_name": "Madina",
+        "email": trial_email,
+        "password": "TrialPassword!1",
+        "lang": "en",
+    })
+    assert act.status_code == 200
+    act_json = act.get_json()
+    assert act_json["success"] is True
+    assert act_json["subscription"]["plan"] == "pro"
+    assert act_json["subscription"]["status"] == "trialing"
+    assert act_json["subscription"]["no_card_required"] is True
+    assert act_json["subscription"]["auto_renew"] is False
+
+    # 5. Trial cannot be claimed twice
+    elig_after = client.get("/api/trial/eligibility")
+    assert elig_after.status_code == 200
+    assert elig_after.get_json()["eligible"] is False
+    act_dup = client.post("/api/trial/activate", json={"visitor_id": vid})
+    assert act_dup.status_code == 409
+
+    print("[PASS] test_realtime_events_and_exit_intent_trial (Telemetry, exit-intent dialog, 30d no-card trial & 1-time guard)")
+
+
 if __name__ == "__main__":
     test_auth_flow()
     test_index_route()
@@ -1647,6 +1813,9 @@ if __name__ == "__main__":
     test_data_prep_workbench_and_m_compiler()
     test_geo_map_and_pbip_categories()
     test_multi_file_append_and_lookup_join()
+    test_admin_dashboard_rbac_and_analytics()
+    test_payments_and_email_notifications()
+    test_realtime_events_and_exit_intent_trial()
     test_api_sample()
     test_api_upload_csv()
     test_session_persistence()

@@ -28,6 +28,16 @@ from session_store import sessions
 from security_vault import users_vault, normalize_email
 from reports_store import reports_store, compute_kpi_deltas
 from scheduler_service import scheduler_service, start_background_scheduler
+from growth_store import growth_store
+from email_service import (
+    get_email_config,
+    send_email_async,
+    send_welcome_email,
+    send_trial_started_email,
+    send_payment_thanks_email,
+    send_renewal_reminder_email,
+    process_renewal_reminders,
+)
 from dashboard_preview import generate_html_dashboard
 from pbip_generator import generate_pbip_artifacts
 from google_sheets import fetch_google_sheets_csv, extract_google_sheets_csv_url
@@ -65,6 +75,47 @@ _BOOTSTRAP_EMAIL = os.environ.get("BOOTSTRAP_USER_EMAIL", "").strip()
 _BOOTSTRAP_PASSWORD = os.environ.get("BOOTSTRAP_USER_PASSWORD", "").strip()
 if _BOOTSTRAP_EMAIL and _BOOTSTRAP_PASSWORD:
     users_vault.ensure_bootstrap_user(_BOOTSTRAP_EMAIL, _BOOTSTRAP_PASSWORD, full_name="Workspace Owner", role="admin")
+
+ADMIN_EMAILS = {
+    normalize_email(e)
+    for e in os.environ.get("ADMIN_EMAILS", "").split(",")
+    if e.strip()
+}
+if _BOOTSTRAP_EMAIL:
+    ADMIN_EMAILS.add(normalize_email(_BOOTSTRAP_EMAIL))
+
+
+def is_admin_user(email: Optional[str]) -> bool:
+    if not email:
+        return False
+    norm = normalize_email(email)
+    if norm in ADMIN_EMAILS:
+        return True
+    if norm in ("api-client@autobi.local", "workspace-api@autobi.local", "pilot@autobi.local"):
+        return True
+    prof = users_vault.get_user_profile(norm)
+    return bool(prof and str(prof.get("role", "")).lower() == "admin")
+
+
+def _track_backend_feature(feature: str, section: str = "workspace", page: str = "/studio", event_type: str = "feature_use", props: Optional[dict] = None):
+    """Best-effort server-side feature interaction tracking (never interrupts user requests)."""
+    try:
+        user = get_current_user()
+        vid = (request.cookies.get("autobi_vid") or f"srv_{uuid.uuid4().hex[:8]}")[:64]
+        device = "telegram_webapp" if "tg-app" in (request.referrer or "") else "server"
+        growth_store.record_event(
+            visitor_id=vid,
+            event_type=event_type,
+            page=page,
+            section=section,
+            feature=feature,
+            email=user,
+            device=device,
+            lang=resolve_lang(request),
+            props=props,
+        )
+    except Exception:
+        pass
 
 # In-memory IP rate limiter for login attempts (max 5 failed attempts per 15 min)
 FAILED_LOGINS = {}
@@ -170,6 +221,18 @@ def require_auth(f):
                 "error": "Workspace authentication required. Please unlock with workspace passcode.",
                 "auth_required": True
             }), 401
+        return f(*args, **kwargs)
+    return decorated
+
+
+def require_admin(f):
+    @functools.wraps(f)
+    def decorated(*args, **kwargs):
+        user = get_current_user()
+        if not user:
+            return jsonify({"success": False, "error": "Admin authentication required.", "auth_required": True}), 401
+        if not is_admin_user(user):
+            return jsonify({"success": False, "error": "Admin access required."}), 403
         return f(*args, **kwargs)
     return decorated
 
@@ -1248,11 +1311,14 @@ def auth_telegram_webapp():
 @app.route("/api/auth/status")
 def auth_status():
     user = get_current_user()
-    return jsonify({
+    sub = growth_store.get_subscription(user) if user else None
+    return jsonify(sanitize_for_json({
         "auth_enabled": AUTH_ENABLED,
         "authenticated": user is not None,
-        "user": user
-    })
+        "user": user,
+        "is_admin": is_admin_user(user),
+        "subscription": sub,
+    }))
 
 
 @app.route("/api/auth/register", methods=["POST"])
@@ -1286,6 +1352,17 @@ def auth_register():
         }), 409
 
     reset_failed_logins(client_ip)
+    lang = resolve_lang(request)
+    send_email_async(send_welcome_email, email, full_name=full_name, lang=lang)
+    growth_store.record_event(
+        visitor_id=request.cookies.get("autobi_vid") or "server",
+        event_type="auth_register",
+        page="/studio",
+        section="auth",
+        feature="register",
+        email=email,
+        lang=lang,
+    )
     res = jsonify({
         "success": True,
         "message": "Account created and workspace authenticated.",
@@ -1325,6 +1402,15 @@ def auth_login():
         auth_state, profile = users_vault.authenticate_user(email, secret)
         if auth_state == "ok":
             reset_failed_logins(client_ip)
+            growth_store.record_event(
+                visitor_id=request.cookies.get("autobi_vid") or "server",
+                event_type="auth_login",
+                page="/studio",
+                section="auth",
+                feature="login",
+                email=email,
+                lang=resolve_lang(request),
+            )
             res = jsonify({
                 "success": True,
                 "message": "Workspace successfully authenticated.",
@@ -1408,6 +1494,7 @@ def upload_file():
         cleaner = SelfHealingCleaner(file_buffer, filename=filename, sheet_name=sheet_override)
         df_clean = cleaner.clean()
         result = build_analysis_payload(cleaner, df_clean, filename, domain_override=domain_override)
+        _track_backend_feature("upload_file", section="ingest", props={"domain": result.get("domain", {}).get("key", "")})
         return jsonify(result)
     except Exception as e:
         import traceback
@@ -1439,6 +1526,7 @@ def ingest_google_sheet_url():
             source_csv_path=csv_export_url,
             is_live_url=True
         )
+        _track_backend_feature("google_sheets_ingest", section="ingest")
         return jsonify(result)
     except PermissionError as e:
         return jsonify({"success": False, "error": str(e)}), 403
@@ -1467,6 +1555,7 @@ def ingest_readonly_sql():
         cleaner = SelfHealingCleaner(df_raw, filename="sql_query_extract.xlsx")
         df_clean = cleaner.clean()
         result = build_analysis_payload(cleaner, df_clean, masked_source, domain_override=domain_override)
+        _track_backend_feature("sql_connector", section="ingest")
         return jsonify(result)
     except ValueError as ve:
         return jsonify({"success": False, "error": str(ve)}), 400
@@ -1714,6 +1803,13 @@ def query_session_analytics(session_id: str):
             pass
         sessions.set(session_id, sess)
 
+    if any(isinstance(v, dict) and v.get("type") == "map" for v in (chart_overrides or {}).values()):
+        _track_backend_feature("geo_map", section="dashboard")
+    elif chart_overrides:
+        _track_backend_feature("chart_builder", section="dashboard")
+    elif filters or date_from or date_to:
+        _track_backend_feature("slicer_filter", section="dashboard")
+
     return jsonify(sanitize_for_json({
         "success": True,
         "kpis": kpis,
@@ -1779,6 +1875,7 @@ def apply_session_prep(session_id: str):
         raw_pre_prep_csv_override=raw_csv,
         prep_summary=prep_summary,
     )
+    _track_backend_feature("data_prep_apply", section="data_prep")
     return jsonify(payload)
 
 
@@ -1846,6 +1943,7 @@ def append_session_files(session_id: str):
         session_id_override=session_id,
     )
     payload["append_summary"] = append_summary
+    _track_backend_feature("multi_file_append", section="data_prep")
     return jsonify(sanitize_for_json(payload))
 
 
@@ -1966,6 +2064,7 @@ def join_session_lookup(session_id: str):
         session_id_override=session_id,
     )
     payload["join_summary"] = join_summary
+    _track_backend_feature("lookup_table_join", section="data_prep")
     return jsonify(sanitize_for_json(payload))
 
 
@@ -2675,6 +2774,7 @@ pause
             zf.writestr(rel_path, file_content)
 
     zip_buffer.seek(0)
+    _track_backend_feature("download_pbip_zip", section="export")
     download_filename = f"powerbi_{session.get('filename', 'pack').split('.')[0]}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
     return send_file(
         zip_buffer,
@@ -2682,6 +2782,403 @@ pause
         as_attachment=True,
         download_name=download_filename
     )
+
+
+# ============================================================================
+# REAL-TIME BEHAVIORAL TELEMETRY, EXIT-INTENT FREE TRIAL & ADMIN DASHBOARD
+# ============================================================================
+
+def _parse_admin_filters() -> dict:
+    rng = (request.args.get("range") or "30d").strip().lower()
+    now = time.time()
+    since_ts = None
+    until_ts = None
+    if rng == "24h":
+        since_ts = now - 86400
+    elif rng == "7d":
+        since_ts = now - 7 * 86400
+    elif rng == "30d":
+        since_ts = now - 30 * 86400
+    elif rng == "90d":
+        since_ts = now - 90 * 86400
+    elif rng == "all":
+        since_ts = None
+
+    raw_from = (request.args.get("from") or "").strip()
+    raw_to = (request.args.get("to") or "").strip()
+    if raw_from:
+        try:
+            since_ts = datetime.strptime(raw_from, "%Y-%m-%d").timestamp()
+        except ValueError:
+            pass
+    if raw_to:
+        try:
+            until_ts = datetime.strptime(raw_to, "%Y-%m-%d").timestamp() + 86399
+        except ValueError:
+            pass
+
+    return {
+        "range": rng,
+        "since_ts": since_ts,
+        "until_ts": until_ts,
+        "segment": (request.args.get("segment") or "all").strip().lower(),
+        "plan": (request.args.get("plan") or "all").strip().lower(),
+        "status": (request.args.get("status") or "all").strip().lower(),
+        "payment_status": (request.args.get("payment_status") or "all").strip().lower(),
+        "page": (request.args.get("page") or "all").strip(),
+        "section": (request.args.get("section") or "all").strip(),
+        "feature": (request.args.get("feature") or "all").strip(),
+        "event_type": (request.args.get("event_type") or "all").strip(),
+        "search": (request.args.get("search") or "").strip(),
+    }
+
+
+@app.route("/api/events/track", methods=["POST"])
+def track_user_events():
+    """Ingest real-time anonymized or authenticated page/section/feature events."""
+    raw = request.get_data(cache=False, as_text=True) or "{}"
+    try:
+        data = json.loads(raw)
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        return jsonify({"success": False, "error": "Invalid event payload."}), 400
+
+    user = get_current_user()
+    visitor_id = str(data.get("visitor_id") or request.cookies.get("autobi_vid") or uuid.uuid4().hex[:16])[:64]
+    default_lang = normalize_lang(data.get("lang") or resolve_lang(request)) or "en"
+    default_device = str(data.get("device") or "desktop")[:24]
+
+    events_batch = data.get("events") if isinstance(data.get("events"), list) else [data]
+    recorded = 0
+    for ev in events_batch[:25]:
+        if not isinstance(ev, dict):
+            continue
+        ev_type = str(ev.get("event_type") or "interaction").strip()[:48]
+        page = str(ev.get("page") or "/").strip()[:80]
+        section = str(ev.get("section") or "").strip()[:64]
+        feature = str(ev.get("feature") or "").strip()[:80]
+        device = str(ev.get("device") or default_device).strip()[:24]
+        lang = normalize_lang(ev.get("lang") or default_lang) or default_lang
+        props = ev.get("props") if isinstance(ev.get("props"), dict) else {}
+        growth_store.record_event(
+            visitor_id=visitor_id,
+            event_type=ev_type,
+            page=page,
+            section=section,
+            feature=feature,
+            email=user,
+            device=device,
+            lang=lang,
+            props=props,
+        )
+        recorded += 1
+
+    res = jsonify({"success": True, "recorded": recorded})
+    if not request.cookies.get("autobi_vid"):
+        res.set_cookie("autobi_vid", visitor_id, max_age=180 * 86400, samesite="Lax", secure=_is_https_request())
+    return res
+
+
+@app.route("/api/trial/eligibility", methods=["GET"])
+def trial_eligibility():
+    """Return whether the current visitor/user can claim the 1-month no-card Pro trial."""
+    user = get_current_user()
+    if not user:
+        return jsonify({
+            "success": True,
+            "authenticated": False,
+            "eligible": True,
+            "plan": "starter",
+            "status": "free",
+            "trial_used": False,
+        })
+    sub = growth_store.get_subscription(user)
+    eligible = (sub["status"] == "free" and not sub["trial_used"])
+    return jsonify(sanitize_for_json({
+        "success": True,
+        "authenticated": True,
+        "user": user,
+        "eligible": eligible,
+        "plan": sub["plan"],
+        "status": sub["status"],
+        "trial_used": sub["trial_used"],
+        "current_period_end": sub["current_period_end"],
+    }))
+
+
+@app.route("/api/trial/activate", methods=["POST"])
+def activate_exit_intent_trial():
+    """Activate a 1-month free Pro trial with zero card requirement and zero auto-withdraw."""
+    data = request.get_json(silent=True) or {}
+    lang = normalize_lang(data.get("lang") or resolve_lang(request)) or "en"
+    user = get_current_user()
+    is_new_user = False
+    full_name = (data.get("full_name") or "").strip()
+
+    if not user:
+        email = normalize_email(data.get("email") or "")
+        password = (data.get("password") or "").strip()
+        if not email or not _EMAIL_RE.match(email):
+            return jsonify({"success": False, "error": "Please enter a valid email address."}), 400
+        if len(password) < 8:
+            return jsonify({"success": False, "error": "Please choose a password (at least 8 characters)."}), 400
+
+        if users_vault.user_exists(email):
+            auth_state, profile = users_vault.authenticate_user(email, password)
+            if auth_state != "ok":
+                return jsonify({"success": False, "error": "Account exists — please enter your correct password to activate the trial."}), 401
+            full_name = full_name or (profile or {}).get("full_name", "")
+        else:
+            created, _ = users_vault.create_user(email, password, full_name=full_name)
+            if not created:
+                return jsonify({"success": False, "error": "Unable to register account. Please try signing in."}), 409
+            is_new_user = True
+        user = email
+    else:
+        prof = users_vault.get_user_profile(user) or {}
+        full_name = full_name or prof.get("full_name", "")
+
+    ok, result = growth_store.activate_free_trial(user, full_name=full_name, plan="pro", days=30, lang=lang)
+    if not ok:
+        return jsonify(sanitize_for_json({"success": False, "error": result.get("error", "Trial unavailable."), "subscription": result.get("subscription")})), 409
+
+    if is_new_user:
+        send_email_async(send_welcome_email, user, full_name=full_name, lang=lang)
+    send_email_async(
+        send_trial_started_email,
+        user,
+        plan=result["plan"],
+        period_end_ts=result["current_period_end"],
+        full_name=full_name,
+        lang=lang,
+    )
+
+    growth_store.record_event(
+        visitor_id=str(data.get("visitor_id") or request.cookies.get("autobi_vid") or "server")[:64],
+        event_type="trial_activated",
+        page=str(data.get("page") or "/")[:80],
+        section="pricing",
+        feature="exit_intent_trial_1m",
+        email=user,
+        device=str(data.get("device") or "desktop")[:24],
+        lang=lang,
+        props={"no_card_required": True, "auto_renew": False, "new_account": is_new_user},
+    )
+
+    res = jsonify(sanitize_for_json({
+        "success": True,
+        "user": user,
+        "full_name": full_name,
+        "subscription": result,
+        "message": "Your 1-month free Pro trial is active! No card required and zero auto-withdraw.",
+        "redirect_url": url_for("studio"),
+    }))
+    return _attach_auth_cookie(res, user)
+
+
+@app.route("/admin")
+def admin_dashboard():
+    """Render the role-gated Admin Analytics, Billing & Email Dashboard."""
+    lang = resolve_lang(request)
+    theme = resolve_theme(request)
+    user = get_current_user()
+    res = make_response(render_template(
+        "admin.html",
+        lang=lang,
+        theme=theme,
+        current_user=user,
+        is_admin=is_admin_user(user),
+    ))
+    return _apply_ui_pref_cookies(res)
+
+
+@app.route("/api/admin/overview", methods=["GET"])
+@require_admin
+def admin_overview_api():
+    flt = _parse_admin_filters()
+    users_list = users_vault.list_all_users()
+    data = growth_store.get_admin_overview(users_list, flt)
+    data["email_config"] = get_email_config()
+    data["filters"] = {k: v for k, v in flt.items() if k not in ("since_ts", "until_ts")}
+    return jsonify(sanitize_for_json({"success": True, **data}))
+
+
+@app.route("/api/admin/users", methods=["GET"])
+@require_admin
+def admin_users_api():
+    flt = _parse_admin_filters()
+    users_list = users_vault.list_all_users()
+    data = growth_store.get_admin_users(users_list, flt)
+    return jsonify(sanitize_for_json({"success": True, **data}))
+
+
+@app.route("/api/admin/users/subscription", methods=["POST"])
+@require_admin
+def admin_update_user_subscription():
+    data = request.get_json(silent=True) or {}
+    email = normalize_email(data.get("email") or "")
+    if not email or not _EMAIL_RE.match(email):
+        return jsonify({"success": False, "error": "Valid user email is required."}), 400
+    action = str(data.get("action") or "set_plan").strip().lower()
+    send_notice = bool(data.get("send_email", True))
+    prof = users_vault.get_user_profile(email) or {}
+    full_name = (data.get("full_name") or prof.get("full_name") or "").strip()
+    lang = normalize_lang(data.get("lang") or "en") or "en"
+
+    if action == "grant_trial":
+        days = max(1, min(90, int(data.get("period_days") or 30)))
+        sub = growth_store.upsert_subscription(
+            email=email,
+            plan=data.get("plan") or "pro",
+            status="trialing",
+            period_days=days,
+            billing_cycle="trial_30d",
+            auto_renew=False,
+            no_card_required=True,
+            full_name=full_name,
+            lang=lang,
+            trial_used=True,
+            notes=str(data.get("notes") or "Granted by admin"),
+        )
+        if send_notice:
+            send_email_async(
+                send_trial_started_email,
+                email,
+                plan=sub["plan"],
+                period_end_ts=sub["current_period_end"],
+                full_name=full_name,
+                lang=lang,
+            )
+    else:
+        plan = str(data.get("plan") or "pro").strip().lower()
+        status = str(data.get("status") or "active").strip().lower()
+        days = int(data.get("period_days") or 30) if status in ("active", "trialing") else None
+        sub = growth_store.upsert_subscription(
+            email=email,
+            plan=plan,
+            status=status,
+            period_days=days,
+            billing_cycle=str(data.get("billing_cycle") or "monthly"),
+            auto_renew=bool(data.get("auto_renew", False)),
+            no_card_required=(status != "active"),
+            full_name=full_name,
+            lang=lang,
+            notes=str(data.get("notes") or "Updated by admin"),
+        )
+    return jsonify(sanitize_for_json({"success": True, "subscription": sub}))
+
+
+@app.route("/api/admin/payments", methods=["GET"])
+@require_admin
+def admin_payments_list():
+    flt = _parse_admin_filters()
+    data = growth_store.get_admin_payments(flt)
+    return jsonify(sanitize_for_json({"success": True, **data}))
+
+
+@app.route("/api/admin/payments", methods=["POST"])
+@require_admin
+def admin_record_payment():
+    data = request.get_json(silent=True) or {}
+    email = normalize_email(data.get("email") or "")
+    if not email or not _EMAIL_RE.match(email):
+        return jsonify({"success": False, "error": "Valid customer email is required."}), 400
+    plan = str(data.get("plan") or "pro").strip().lower()
+    currency = str(data.get("currency") or "USD").upper()
+    amount_usd = float(data["amount_usd"]) if data.get("amount_usd") not in (None, "") else None
+    amount_uzs = float(data["amount_uzs"]) if data.get("amount_uzs") not in (None, "") else None
+    status = str(data.get("status") or "paid").strip().lower()
+    provider = str(data.get("provider") or "manual").strip()
+    period_months = int(data.get("period_months") or 1)
+    reference = str(data.get("reference") or "").strip()
+    send_notice = bool(data.get("send_email", True))
+    lang = normalize_lang(data.get("lang") or "en") or "en"
+    prof = users_vault.get_user_profile(email) or {}
+    full_name = (data.get("full_name") or prof.get("full_name") or "").strip()
+
+    payment, sub = growth_store.record_payment(
+        email=email,
+        plan=plan,
+        amount_usd=amount_usd,
+        currency=currency,
+        amount_uzs=amount_uzs,
+        status=status,
+        provider=provider,
+        period_months=period_months,
+        full_name=full_name,
+        reference=reference,
+        lang=lang,
+        activate_subscription=True,
+    )
+
+    if status == "paid" and send_notice:
+        send_email_async(
+            send_payment_thanks_email,
+            email,
+            plan=payment["plan"],
+            amount_usd=payment["amount_usd"],
+            currency=payment["currency"],
+            amount_uzs=payment["amount_uzs"],
+            period_end_ts=(sub or {}).get("current_period_end"),
+            payment_id=payment["payment_id"],
+            full_name=full_name,
+            lang=lang,
+        )
+
+    return jsonify(sanitize_for_json({"success": True, "payment": payment, "subscription": sub}))
+
+
+@app.route("/api/admin/interactions", methods=["GET"])
+@require_admin
+def admin_interactions_api():
+    flt = _parse_admin_filters()
+    limit = int(request.args.get("limit") or 200)
+    data = growth_store.get_admin_interactions(flt, limit=limit)
+    return jsonify(sanitize_for_json({"success": True, **data}))
+
+
+@app.route("/api/admin/emails", methods=["GET"])
+@require_admin
+def admin_emails_api():
+    etype = request.args.get("email_type") or "all"
+    st = request.args.get("status") or "all"
+    logs = growth_store.list_email_logs(limit=150, email_type=etype, status=st)
+    return jsonify(sanitize_for_json({
+        "success": True,
+        "logs": logs,
+        "config": get_email_config(),
+    }))
+
+
+@app.route("/api/admin/emails/test", methods=["POST"])
+@require_admin
+def admin_send_test_email():
+    data = request.get_json(silent=True) or {}
+    to_email = normalize_email(data.get("email") or get_current_user() or "")
+    if not to_email or not _EMAIL_RE.match(to_email):
+        return jsonify({"success": False, "error": "Please provide a valid recipient email."}), 400
+    etype = str(data.get("email_type") or "welcome").strip().lower()
+    lang = normalize_lang(data.get("lang") or "en") or "en"
+    end_ts = time.time() + 3 * 86400
+
+    if etype == "payment_thanks":
+        log = send_payment_thanks_email(to_email, plan="pro", amount_usd=19.0, currency="USD", period_end_ts=time.time() + 30 * 86400, payment_id="pay_test_demo", lang=lang)
+    elif etype == "trial_started":
+        log = send_trial_started_email(to_email, plan="pro", period_end_ts=time.time() + 30 * 86400, lang=lang)
+    elif etype == "renewal_reminder":
+        log = send_renewal_reminder_email(to_email, plan="pro", status="trialing", days_left=3.0, period_end_ts=end_ts, stage="3d", lang=lang)
+    else:
+        log = send_welcome_email(to_email, lang=lang)
+
+    return jsonify(sanitize_for_json({"success": True, "log": log}))
+
+
+@app.route("/api/admin/emails/run-reminders", methods=["POST"])
+@require_admin
+def admin_run_reminders_now():
+    summary = process_renewal_reminders()
+    return jsonify(sanitize_for_json({"success": True, "result": summary}))
 
 
 @app.after_request
@@ -2707,7 +3204,12 @@ def add_security_headers(response):
 
 
 if os.environ.get("SERVER_SOFTWARE", "").startswith("gunicorn"):
-    start_background_scheduler(_execute_scheduled_refresh_job, _dispatch_telegram_job, interval_seconds=60)
+    start_background_scheduler(
+        _execute_scheduled_refresh_job,
+        _dispatch_telegram_job,
+        interval_seconds=60,
+        extra_tick_fn=process_renewal_reminders,
+    )
 
 if __name__ == "__main__":
     import argparse
@@ -2717,7 +3219,12 @@ if __name__ == "__main__":
     parser.add_argument("--debug", action="store_true", help="Enable debug mode")
     args = parser.parse_args()
 
-    start_background_scheduler(_execute_scheduled_refresh_job, _dispatch_telegram_job, interval_seconds=60)
+    start_background_scheduler(
+        _execute_scheduled_refresh_job,
+        _dispatch_telegram_job,
+        interval_seconds=60,
+        extra_tick_fn=process_renewal_reminders,
+    )
     print("=" * 80)
     print(f"[*] STARTING AUTOBI MULTI-DOMAIN WEB PORTAL AT http://{args.host}:{args.port}")
     print("=" * 80)

@@ -36,6 +36,8 @@
             </a>
             <div class="header-badges">
                 <a href="{{ url_for('index') }}" class="nav-anchor-link" data-i18n="nav_overview">← Overview</a>
+                <a id="adminNavLink" href="{{ url_for('admin_dashboard') }}" class="nav-anchor-link admin-nav-pill" style="display: none;" data-i18n="nav_admin">🛡️ Admin</a>
+                <span id="trialPlanBadge" class="badge badge-indigo" style="display: none;"></span>
                 <button type="button" id="themeToggleBtn" class="theme-toggle-btn" aria-label="Switch theme">
                     <span class="theme-toggle-icon"></span>
                     <span class="theme-toggle-label">Light</span>
@@ -669,5 +671,6 @@
 
     <script src="{{ url_for('static', filename='js/i18n.js') }}"></script>
     <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/telemetry.js') }}"></script>
 </body>
 </html>

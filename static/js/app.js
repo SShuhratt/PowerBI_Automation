@@ -218,6 +218,24 @@ document.addEventListener('DOMContentLoaded', () => {
                         if (userEmailSpan) userEmailSpan.textContent = data.user || t('badge_authenticated');
                     }
                     if (logoutBtn) logoutBtn.style.display = 'inline-flex';
+                    const adminNavLink = document.getElementById('adminNavLink');
+                    if (adminNavLink) {
+                        adminNavLink.style.display = data.is_admin ? 'inline-flex' : 'none';
+                    }
+                    const trialBadge = document.getElementById('trialPlanBadge');
+                    if (trialBadge && data.subscription) {
+                        const sub = data.subscription;
+                        if (sub.status === 'trialing') {
+                            const d = Math.max(0, Math.ceil(sub.days_left || 0));
+                            trialBadge.textContent = t('badge_trial_active', { plan: (sub.plan || 'Pro').toUpperCase(), days: d });
+                            trialBadge.style.display = 'inline-flex';
+                        } else if (sub.status === 'active' && sub.plan && sub.plan !== 'starter') {
+                            trialBadge.textContent = `★ ${sub.plan.toUpperCase()}`;
+                            trialBadge.style.display = 'inline-flex';
+                        } else {
+                            trialBadge.style.display = 'none';
+                        }
+                    }
                 }
             } else {
                 isAuthenticated = true;

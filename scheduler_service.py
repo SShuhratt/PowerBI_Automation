@@ -388,6 +388,7 @@ def start_background_scheduler(
     runner_fn: Callable[[str, str], Dict[str, Any]],
     dispatch_fn: Callable[..., Dict[str, Any]],
     interval_seconds: int = 60,
+    extra_tick_fn: Optional[Callable[[], Any]] = None,
 ):
     """Launch a single daemon polling thread per process to process due schedules safely."""
     global _SCHEDULER_STARTED
@@ -405,6 +406,17 @@ def start_background_scheduler(
                     scheduler_service.run_due_schedules(runner_fn, dispatch_fn)
                 except Exception as exc:
                     print(f"[Scheduler] Background tick error: {exc}")
+                if extra_tick_fn is not None:
+                    try:
+                        owner_id = str(uuid.uuid4())
+                        if scheduler_service.acquire_lease("renewal_reminders_tick", owner_id, ttl_seconds=3500.0):
+                            try:
+                                extra_tick_fn()
+                            finally:
+                                # Keep lease for ~1h by NOT releasing early so other workers skip duplicates
+                                pass
+                    except Exception as exc:
+                        print(f"[Scheduler] Renewal reminder tick error: {exc}")
 
         t = threading.Thread(target=_loop, name="autobi-digest-scheduler", daemon=True)
         t.start()

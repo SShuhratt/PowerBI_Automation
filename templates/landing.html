@@ -536,7 +536,40 @@
         </footer>
     </div>
 
+    <!-- Single-Show Exit-Intent 1-Month Free Pro Trial Dialog -->
+    <dialog id="exitTrialDialog" class="exit-trial-dialog" aria-labelledby="exitTrialTitle">
+        <div class="exit-trial-card">
+            <button type="button" id="exitTrialCloseBtn" class="auth-modal-close" aria-label="Close offer">&times;</button>
+            <div class="exit-trial-badge" data-i18n="exit_trial_badge">LIMITED 1-TIME OFFER · NO CARD</div>
+            <h3 id="exitTrialTitle" data-i18n="exit_trial_title">Wait — try AutoBI Pro free for 1 full month</h3>
+            <p class="exit-trial-sub" data-i18n="exit_trial_sub">No credit card required. No automatic withdrawal when the 30 days end — we only send a friendly reminder.</p>
+
+            <ul class="exit-trial-perks">
+                <li data-i18n="exit_trial_p1">✓ Full Data Prep Workbench &amp; Power Query M compiler</li>
+                <li data-i18n="exit_trial_p2">✓ Interactive chart builder, slicers &amp; offline Geo Maps</li>
+                <li data-i18n="exit_trial_p3">✓ Encrypted My Reports gallery, MoM deltas &amp; CBU FX</li>
+            </ul>
+
+            <form id="exitTrialForm" class="auth-form" novalidate>
+                <div id="exitTrialAuthFields" class="exit-trial-fields">
+                    <input type="text" id="exitTrialName" placeholder="Your name (optional)" data-i18n-placeholder="exit_trial_name_ph" autocomplete="name">
+                    <input type="email" id="exitTrialEmail" placeholder="Work email (name@company.com)" data-i18n-placeholder="exit_trial_email_ph" autocomplete="email">
+                    <input type="password" id="exitTrialPassword" placeholder="Create password (min 8 chars)" data-i18n-placeholder="exit_trial_pw_ph" autocomplete="new-password">
+                </div>
+                <div id="exitTrialError" class="auth-error-msg" style="display: none;"></div>
+                <div id="exitTrialSuccess" class="exit-trial-success" style="display: none;"></div>
+                <button type="submit" id="exitTrialSubmitBtn" class="btn btn-emerald" style="width: 100%; justify-content: center; padding: 11px;" data-i18n="exit_trial_cta">
+                    Claim 1-Month Free Pro Trial →
+                </button>
+                <button type="button" id="exitTrialDismissBtn" class="exit-trial-dismiss" data-i18n="exit_trial_dismiss">
+                    No thanks, I’ll stay on Free Starter
+                </button>
+            </form>
+        </div>
+    </dialog>
+
     <script src="{{ url_for('static', filename='js/i18n.js') }}"></script>
     <script src="{{ url_for('static', filename='js/landing3d.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/telemetry.js') }}"></script>
 </body>
 </html>

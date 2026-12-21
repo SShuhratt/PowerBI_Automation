@@ -13,7 +13,7 @@ import hmac
 import base64
 import hashlib
 import sqlite3
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 
@@ -253,6 +253,78 @@ class EncryptedUserStore:
             if row:
                 return
         self.create_user(norm_email, password, full_name=full_name, role=role)
+
+    def get_user_profile(self, email: str) -> Optional[Dict[str, Any]]:
+        """Decrypt and return stored profile for an email (or None if missing)."""
+        norm_email = normalize_email(email)
+        if not norm_email:
+            return None
+        e_hash = blind_index_email(norm_email)
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT encrypted_profile, created_at, updated_at FROM users WHERE email_hash = ?;",
+                (e_hash,),
+            ).fetchone()
+            if not row:
+                return None
+            enc_profile, created_at, updated_at = row
+            try:
+                profile = decrypt_json(enc_profile, aad=e_hash.encode("ascii")) or {}
+            except Exception:
+                profile = {"email": norm_email}
+            profile.setdefault("email", norm_email)
+            profile.setdefault("full_name", "")
+            profile.setdefault("role", "analyst")
+            profile["email_hash"] = e_hash
+            profile["created_at"] = created_at
+            profile["updated_at"] = updated_at
+            return profile
+
+    def list_all_users(self) -> List[Dict[str, Any]]:
+        """Decrypt and return all registered users ordered newest first."""
+        out: List[Dict[str, Any]] = []
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT email_hash, encrypted_profile, created_at, updated_at FROM users ORDER BY created_at DESC;"
+            ).fetchall()
+        for e_hash, enc_profile, created_at, updated_at in rows:
+            try:
+                profile = decrypt_json(enc_profile, aad=e_hash.encode("ascii")) or {}
+            except Exception:
+                profile = {}
+            out.append({
+                "email_hash": e_hash,
+                "email": normalize_email(profile.get("email", "")),
+                "full_name": (profile.get("full_name") or "").strip(),
+                "role": profile.get("role") or "analyst",
+                "created_at": created_at,
+                "updated_at": updated_at,
+            })
+        return out
+
+    def update_user_role(self, email: str, role: str) -> bool:
+        """Update and re-encrypt a user's role in the vault."""
+        norm_email = normalize_email(email)
+        e_hash = blind_index_email(norm_email)
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT encrypted_profile FROM users WHERE email_hash = ?;",
+                (e_hash,),
+            ).fetchone()
+            if not row:
+                return False
+            try:
+                profile = decrypt_json(row[0], aad=e_hash.encode("ascii")) or {}
+            except Exception:
+                profile = {"email": norm_email}
+            profile["email"] = norm_email
+            profile["role"] = str(role or "analyst").strip().lower()
+            enc_profile = encrypt_json(profile, aad=e_hash.encode("ascii"))
+            conn.execute(
+                "UPDATE users SET encrypted_profile = ?, updated_at = ? WHERE email_hash = ?;",
+                (enc_profile, time.time(), e_hash),
+            )
+            return True
 
 
 users_vault = EncryptedUserStore()
