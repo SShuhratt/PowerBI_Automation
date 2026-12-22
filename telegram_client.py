@@ -52,6 +52,12 @@ def init_telegram_db(db_path: Optional[str] = None):
                     value TEXT NOT NULL
                 );
             """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS telegram_processed_updates (
+                    update_id INTEGER PRIMARY KEY,
+                    created_at REAL NOT NULL
+                );
+            """)
     finally:
         conn.close()
 
@@ -163,6 +169,26 @@ def set_last_update_offset(offset: int, db_path: Optional[str] = None):
     try:
         with conn:
             conn.execute("INSERT OR REPLACE INTO telegram_meta (key, value) VALUES ('last_update_offset', ?)", (str(offset),))
+    finally:
+        conn.close()
+
+
+def claim_telegram_update(update_id: int, db_path: Optional[str] = None) -> bool:
+    """Atomically claim a Telegram webhook update_id once across all workers (prevents duplicate retries)."""
+    init_telegram_db(db_path)
+    p = _get_db_path(db_path)
+    now = time.time()
+    conn = sqlite3.connect(p, timeout=10.0)
+    try:
+        with conn:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO telegram_processed_updates (update_id, created_at) VALUES (?, ?);",
+                (int(update_id), now),
+            )
+            claimed = (cur.rowcount or 0) > 0
+            if claimed and (int(update_id) % 50 == 0):
+                conn.execute("DELETE FROM telegram_processed_updates WHERE created_at < ?;", (now - 7 * 86400,))
+            return claimed
     finally:
         conn.close()
 

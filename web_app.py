@@ -13,6 +13,7 @@ import zipfile
 import time
 import hmac
 import hashlib
+import threading
 from datetime import datetime, timedelta
 from typing import Any, Dict, Optional
 import functools
@@ -46,6 +47,7 @@ from p2p_payments import (
     verify_receipt_with_gemini,
     evaluate_receipt_against_intent,
     verify_p2p_webhook_signature,
+    extract_table_csv_from_pdf_with_gemini,
 )
 from dashboard_preview import generate_html_dashboard
 from pbip_generator import generate_pbip_artifacts
@@ -1495,17 +1497,50 @@ def upload_file():
 
     filename = file.filename
     lower_ext = os.path.splitext(filename)[1].lower()
-    if lower_ext not in [".xlsx", ".xls", ".csv"]:
-        return jsonify({"success": False, "error": f"Unsupported format '{lower_ext}'. Please upload an Excel or CSV file."}), 400
+    if lower_ext not in [".xlsx", ".xls", ".csv", ".pdf"]:
+        return jsonify({"success": False, "error": f"Unsupported format '{lower_ext}'. Please upload an Excel, CSV, or raw data PDF file."}), 400
 
     try:
         file_bytes = file.read()
+        effective_filename = filename
         file_buffer = io.BytesIO(file_bytes)
 
-        cleaner = SelfHealingCleaner(file_buffer, filename=filename, sheet_name=sheet_override)
+        if lower_ext == ".pdf":
+            if _detect_receipt_mime(file_bytes) != "application/pdf":
+                return jsonify({"success": False, "error": "Invalid PDF header."}), 400
+            cfg = get_p2p_config()
+            clf = verify_receipt_with_gemini(
+                file_bytes,
+                mime_type="application/pdf",
+                expected_exact_uzs=0.0,
+                expected_base_uzs=0.0,
+                expected_card_last4=cfg["card_last4"],
+            )
+            if not clf.get("available"):
+                return jsonify({"success": False, "error": clf.get("reason") or "PDF classifier unavailable."}), 400
+            ext = clf.get("extracted") or {}
+            doc_cat = str(ext.get("document_category") or "").strip().lower()
+            if doc_cat == "payment_receipt" or ext.get("is_payment_receipt"):
+                return jsonify({
+                    "success": False,
+                    "error": "This PDF looks like a payment check/receipt, not raw business data. Upload payment checks inside the Upgrade checkout dialog or @auto_bibot.",
+                }), 400
+            if doc_cat != "business_data_table" and not ext.get("has_extractable_table"):
+                summary = str(ext.get("document_summary") or "No structured table found.")
+                return jsonify({
+                    "success": False,
+                    "error": f"This PDF does not contain an extractable business data table ({summary}). Please upload .xlsx, .csv, or a tabular PDF.",
+                }), 400
+            csv_text, tbl_meta = extract_table_csv_from_pdf_with_gemini(file_bytes, mime_type="application/pdf")
+            if not csv_text:
+                return jsonify({"success": False, "error": tbl_meta.get("error") or "Could not extract data rows from PDF."}), 400
+            file_buffer = io.BytesIO(csv_text.encode("utf-8"))
+            effective_filename = (os.path.splitext(filename)[0] or "pdf_extract") + ".csv"
+
+        cleaner = SelfHealingCleaner(file_buffer, filename=effective_filename, sheet_name=sheet_override)
         df_clean = cleaner.clean()
         result = build_analysis_payload(cleaner, df_clean, filename, domain_override=domain_override)
-        _track_backend_feature("upload_file", section="ingest", props={"domain": result.get("domain", {}).get("key", "")})
+        _track_backend_feature("upload_file", section="ingest", props={"domain": result.get("domain", {}).get("key", ""), "ext": lower_ext})
         return jsonify(result)
     except Exception as e:
         import traceback
@@ -2577,7 +2612,7 @@ def setup_telegram_webhook():
 
 @app.route("/api/telegram/webhook", methods=["POST"])
 def telegram_webhook():
-    """Interactive Telegram Bot Webhook handling /start, /demo, /reports, /help and chat file uploads."""
+    """Interactive Telegram Bot Webhook handling /start, /demo, /reports, receipts, data PDFs & spreadsheets."""
     from telegram_client import (
         get_default_telegram_config,
         get_webapp_base_url,
@@ -2585,6 +2620,7 @@ def telegram_webhook():
         send_telegram_message,
         dispatch_executive_report,
         download_telegram_file,
+        claim_telegram_update,
     )
 
     secret_hdr = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "").strip()
@@ -2593,6 +2629,13 @@ def telegram_webhook():
         return jsonify({"ok": False, "error": "Invalid webhook secret token."}), 403
 
     update = request.get_json(silent=True) or {}
+    raw_update_id = update.get("update_id")
+    if raw_update_id is not None:
+        try:
+            if not claim_telegram_update(int(raw_update_id)):
+                return jsonify({"ok": True, "duplicate_update": True})
+        except Exception:
+            pass
     token = get_default_telegram_config()[0]
 
     # 0. Handle inline button callbacks (Admin P2P Approve / Reject)
@@ -2705,40 +2748,38 @@ def telegram_webhook():
 
     webapp_base = get_webapp_base_url()
 
-    # 1. Payment receipt photo or PNG/JPG/WEBP/PDF document sent to @auto_bibot -> Gemini OCR + Humo ledger cross-check
+    # 1. Photo or PNG/JPG/WEBP/PDF sent to @auto_bibot -> classify Payment Check vs Raw Data PDF
     receipt_file_id = None
-    receipt_ext = ""
+    receipt_name = "document"
     photos = msg.get("photo")
     doc = msg.get("document")
     if isinstance(photos, list) and photos:
         best_photo = photos[-1] if isinstance(photos[-1], dict) else None
         if best_photo and best_photo.get("file_id"):
             receipt_file_id = best_photo["file_id"]
-            receipt_ext = ".jpg"
+            receipt_name = "telegram_photo.jpg"
     elif isinstance(doc, dict) and doc.get("file_id"):
         doc_name = (doc.get("file_name") or "").strip()
         receipt_ext = os.path.splitext(doc_name)[1].lower()
         if receipt_ext in (".png", ".jpg", ".jpeg", ".webp", ".pdf"):
             receipt_file_id = doc["file_id"]
+            receipt_name = doc_name or f"telegram_upload{receipt_ext}"
 
-    if receipt_file_id:
-        if ctype != "private":
-            return jsonify({"ok": True, "ignored": "group_receipt"})
+    def _run_tg_receipt_or_pdf():
         try:
             buf, _ = download_telegram_file(receipt_file_id, token)
             raw_bytes = buf.read(_RECEIPT_MAX_BYTES + 1)
             if len(raw_bytes) > _RECEIPT_MAX_BYTES:
-                send_telegram_message("⚠️ Receipt file must be 10 MB or smaller.", str(chat_id), token)
-                return jsonify({"ok": True, "handled": "tg_receipt_too_large"})
+                send_telegram_message("⚠️ File must be 10 MB or smaller.", str(chat_id), token)
+                return {"ok": True, "handled": "tg_receipt_too_large"}
             mime_type = _detect_receipt_mime(raw_bytes)
             if not mime_type or mime_type not in _RECEIPT_ALLOWED_MIMES:
-                send_telegram_message("⚠️ Unsupported receipt format. Please send PNG, JPG, WEBP, or PDF.", str(chat_id), token)
-                return jsonify({"ok": True, "handled": "tg_receipt_bad_mime"})
+                send_telegram_message("⚠️ Unsupported file format. Please send PNG, JPG, WEBP, PDF, XLSX, or CSV.", str(chat_id), token)
+                return {"ok": True, "handled": "tg_receipt_bad_mime"}
 
             cfg = get_p2p_config()
             receipt_sha = hashlib.sha256(raw_bytes).hexdigest()
 
-            # Check if caption mentions a specific intent_id (e.g. p2p_abc123...)
             m_intent = re.search(r"\b(p2p_[a-f0-9]{8,24})\b", text, re.IGNORECASE)
             target_intent = growth_store.get_p2p_intent(m_intent.group(1).lower()) if m_intent else None
 
@@ -2751,7 +2792,54 @@ def telegram_webhook():
                 expected_base_uzs=exp_base,
                 expected_card_last4=cfg["card_last4"],
             )
+            if not ocr_res.get("available"):
+                send_telegram_message(f"⚠️ Document classifier/OCR unavailable: {ocr_res.get('reason')}", str(chat_id), token)
+                return {"ok": True, "handled": "tg_receipt_ocr_unavailable"}
+
             ext = (ocr_res or {}).get("extracted") or {}
+            doc_cat = str(ext.get("document_category") or "").strip().lower()
+            is_check = (doc_cat == "payment_receipt") or bool(ext.get("is_payment_receipt"))
+            is_raw_table = (not is_check) and (doc_cat == "business_data_table" or bool(ext.get("has_extractable_table")))
+            doc_summary = str(ext.get("document_summary") or "").strip()
+
+            # Branch A: Raw Business Data PDF / Table Image -> Extract CSV & run AutoBI Data/Power BI Engine!
+            if is_raw_table and not target_intent:
+                csv_text, tbl_meta = extract_table_csv_from_pdf_with_gemini(raw_bytes, mime_type=mime_type)
+                if not csv_text:
+                    send_telegram_message(
+                        f"📊 Detected a business data table ({doc_summary or receipt_name}), "
+                        f"but extraction failed: {tbl_meta.get('error', 'unknown error')}.\n"
+                        f"Tip: export or send as <code>.xlsx</code> or <code>.csv</code> for 100% lossless ingestion.",
+                        str(chat_id),
+                        token,
+                    )
+                    return {"ok": True, "handled": "tg_data_pdf_extract_failed"}
+                base_csv_name = (os.path.splitext(receipt_name)[0] or "pdf_data") + ".csv"
+                cleaner = SelfHealingCleaner(io.BytesIO(csv_text.encode("utf-8")), filename=base_csv_name)
+                df_clean = cleaner.clean()
+                payload = build_analysis_payload(cleaner, df_clean, receipt_name)
+                sess_data = sessions.get(payload["session_id"]) or {}
+                dispatch_executive_report(
+                    sess_data,
+                    targets=[str(chat_id)],
+                    bot_token=token,
+                    session_id=payload["session_id"],
+                    webapp_url=webapp_base,
+                )
+                return {"ok": True, "handled": "tg_data_pdf_bi", "session_id": payload["session_id"]}
+
+            # Branch B: Unrelated document / photo (neither payment check nor raw data table)
+            if not is_check:
+                send_telegram_message(
+                    f"ℹ️ <b>Not recognized as a payment check or BI data table</b>\n"
+                    f"• Summary: {doc_summary or 'Unrecognized image/PDF content'}\n"
+                    f"• Send a payment receipt (Payme/Click/Paynet/Bank) to verify payment, or a <code>.xlsx</code> / <code>.csv</code> / tabular PDF for AutoBI analytics.",
+                    str(chat_id),
+                    token,
+                )
+                return {"ok": True, "handled": "tg_document_other"}
+
+            # Branch C: Payment Receipt / Check -> OCR verification & Humo ledger cross-check
             ocr_amt = float(ext.get("amount_uzs") or 0.0)
             ocr_app = str(ext.get("payment_app") or "Unknown app")
             ocr_card = str(ext.get("recipient_card_last4") or "")
@@ -2761,14 +2849,12 @@ def telegram_webhook():
             tampered = bool(ext.get("tampering_detected"))
             model_used = ocr_res.get("model") or cfg["gemini_ocr_model"]
 
-            # If no intent ID in caption, auto-search active intents matching OCR amount
-            if not target_intent and ocr_amt > 0 and ext.get("is_payment_receipt") and not tampered:
+            if not target_intent and ocr_amt > 0 and not tampered:
                 for candidate in growth_store.list_p2p_intents(status="pending", limit=50):
                     if abs(candidate["exact_amount_uzs"] - ocr_amt) <= 50.0 or abs(candidate["base_amount_uzs"] - ocr_amt) <= 50.0:
                         target_intent = candidate
                         break
 
-            # Cross-check against recent @HUMOcardbot deposits
             humo_match = None
             if ocr_amt > 0:
                 for tx in growth_store.list_humo_incoming_txs(limit=50):
@@ -2781,7 +2867,7 @@ def telegram_webhook():
                 dup_id = growth_store.is_duplicate_receipt(receipt_sha, receipt_tx_id=ocr_tx_id, exclude_intent_id=target_intent["intent_id"])
                 if dup_id:
                     send_telegram_message("⚠️ This payment check was already submitted for another intent.", str(chat_id), token)
-                    return jsonify({"ok": True, "handled": "tg_receipt_duplicate"})
+                    return {"ok": True, "handled": "tg_receipt_duplicate"}
                 eval_res = evaluate_receipt_against_intent(ocr_res, target_intent, expected_card_last4=cfg["card_last4"])
                 outcome = growth_store.attach_receipt_ocr_to_intent(
                     intent_id=target_intent["intent_id"],
@@ -2801,7 +2887,7 @@ def telegram_webhook():
                         str(chat_id),
                         token,
                     )
-                    return jsonify({"ok": True, "handled": "tg_receipt_activated", "intent_id": upd_it["intent_id"]})
+                    return {"ok": True, "handled": "tg_receipt_activated", "intent_id": upd_it["intent_id"]}
                 elif outcome.get("status") in ("receipt_verified_awaiting_bank", "manual_review"):
                     _notify_admin_telegram_p2p(upd_it, ocr_result=ocr_res, evaluation=eval_res)
                     send_telegram_message(
@@ -2810,12 +2896,7 @@ def telegram_webhook():
                         str(chat_id),
                         token,
                     )
-                    return jsonify({"ok": True, "handled": "tg_receipt_linked", "intent_id": upd_it["intent_id"]})
-
-            # Standalone check verification report (e.g. test transfer or unlinked receipt)
-            if not ocr_res.get("available"):
-                send_telegram_message(f"⚠️ Receipt OCR unavailable: {ocr_res.get('reason')}", str(chat_id), token)
-                return jsonify({"ok": True, "handled": "tg_receipt_ocr_unavailable"})
+                    return {"ok": True, "handled": "tg_receipt_linked", "intent_id": upd_it["intent_id"]}
 
             card_line = f"*{ocr_card}" if ocr_card else "masked/not shown"
             tamper_line = f"⚠️ Flagged ({ext.get('tampering_notes') or 'suspect'})" if tampered else "Clean"
@@ -2826,7 +2907,7 @@ def telegram_webhook():
             )
             send_telegram_message(
                 f"🧾 <b>Gemini OCR Check Result</b> (<code>{model_used}</code>)\n"
-                f"• Receipt detected: <b>{'Yes' if ext.get('is_payment_receipt') else 'No'}</b> ({ocr_status})\n"
+                f"• Receipt detected: <b>Yes</b> ({ocr_status})\n"
                 f"• App: <b>{ocr_app}</b>\n"
                 f"• Amount: <b>{int(round(ocr_amt)):,} UZS</b> {ext.get('currency') or ''}\n"
                 f"• To card: <b>{card_line}</b> (expected *{cfg['card_last4']})\n"
@@ -2836,15 +2917,23 @@ def telegram_webhook():
                 str(chat_id),
                 token,
             )
-            return jsonify({
+            return {
                 "ok": True,
                 "handled": "tg_receipt_checked",
                 "ocr_amount_uzs": ocr_amt,
                 "humo_matched_tx": humo_match["tx_id"] if humo_match else "",
-            })
+            }
         except Exception as exc:
-            send_telegram_message(f"⚠️ Could not inspect receipt: {exc}", str(chat_id), token)
-            return jsonify({"ok": True, "handled": "tg_receipt_error"})
+            send_telegram_message(f"⚠️ Could not inspect document: {exc}", str(chat_id), token)
+            return {"ok": True, "handled": "tg_receipt_error"}
+
+    if receipt_file_id:
+        if ctype != "private":
+            return jsonify({"ok": True, "ignored": "group_receipt"})
+        if app.config.get("TESTING"):
+            return jsonify(_run_tg_receipt_or_pdf())
+        threading.Thread(target=_run_tg_receipt_or_pdf, daemon=True).start()
+        return jsonify({"ok": True, "queued": "tg_receipt_or_pdf"})
 
     # 2. Spreadsheet file directly dropped into Telegram chat -> instant BI + Mini App button!
     if isinstance(doc, dict) and doc.get("file_id"):

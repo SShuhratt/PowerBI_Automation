@@ -10,6 +10,8 @@ Handles:
 
 import os
 import re
+import io
+import csv
 import json
 import hmac
 import base64
@@ -35,9 +37,26 @@ PLAN_BILLING_USD = {
 RECEIPT_OCR_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
+        "document_category": {
+            "type": "string",
+            "enum": ["payment_receipt", "business_data_table", "other"],
+            "description": (
+                "'payment_receipt' ONLY for a single bank/card/wallet transfer check or payment confirmation; "
+                "'business_data_table' for a raw multi-row tabular business dataset, 1C/ERP report, sales/inventory/HR sheet, or multi-transaction ledger/bank statement needing BI analytics; "
+                "'other' for unrelated photos or prose documents."
+            ),
+        },
+        "document_summary": {
+            "type": "string",
+            "description": "Concise 1-sentence description of what the document or image is.",
+        },
+        "has_extractable_table": {
+            "type": "boolean",
+            "description": "True if this document contains structured tabular columns and rows suitable for BI dataset extraction.",
+        },
         "is_payment_receipt": {
             "type": "boolean",
-            "description": "True only if this image or PDF is a bank/payment app transfer receipt or check.",
+            "description": "True only if this image or PDF is a single bank/payment app transfer receipt or check (document_category == 'payment_receipt').",
         },
         "status": {
             "type": "string",
@@ -54,7 +73,7 @@ RECEIPT_OCR_SCHEMA: Dict[str, Any] = {
         },
         "recipient_card_last4": {
             "type": "string",
-            "description": "Last 4 digits of the recipient/destination card if visible (e.g., '6751'). Empty string if not visible.",
+            "description": "Last 4 digits of the recipient/destination card if visible (e.g., '6316'). Empty string if not visible.",
         },
         "recipient_name": {
             "type": "string",
@@ -70,7 +89,7 @@ RECEIPT_OCR_SCHEMA: Dict[str, Any] = {
         },
         "payment_app": {
             "type": "string",
-            "description": "Detected payment app or bank (e.g., Payme, Click, Hamkorbank, TBC, Anorbank, Ipak Yuli, Kapitalbank, Humo, etc.).",
+            "description": "Detected payment app or bank (e.g., Payme, Click, Paynet, Hamkorbank, TBC, Anorbank, Ipak Yuli, Kapitalbank, Humo, etc.).",
         },
         "transaction_id": {
             "type": "string",
@@ -82,7 +101,7 @@ RECEIPT_OCR_SCHEMA: Dict[str, Any] = {
         },
         "confidence": {
             "type": "number",
-            "description": "Confidence from 0.0 to 1.0 that the extracted receipt fields are genuine and legible.",
+            "description": "Confidence from 0.0 to 1.0 that the extracted classification/receipt fields are genuine and legible.",
         },
         "tampering_detected": {
             "type": "boolean",
@@ -94,6 +113,9 @@ RECEIPT_OCR_SCHEMA: Dict[str, Any] = {
         },
     },
     "required": [
+        "document_category",
+        "document_summary",
+        "has_extractable_table",
         "is_payment_receipt",
         "status",
         "amount_uzs",
@@ -104,6 +126,30 @@ RECEIPT_OCR_SCHEMA: Dict[str, Any] = {
         "confidence",
         "tampering_detected",
     ],
+}
+
+TABLE_EXTRACT_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "table_title": {
+            "type": "string",
+            "description": "Short descriptive title of the table.",
+        },
+        "columns": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Ordered column header names for the main business data table.",
+        },
+        "rows": {
+            "type": "array",
+            "items": {
+                "type": "array",
+                "items": {"type": "string"},
+            },
+            "description": "Data rows (each row array must have the exact same length as 'columns'; skip page footers/banners).",
+        },
+    },
+    "required": ["columns", "rows"],
 }
 
 _INCOMING_KEYWORDS = (
@@ -416,14 +462,14 @@ def verify_receipt_with_gemini(
         else f"recipient HUMO card may end in *{expected_card_last4} (report whatever digits are visible)."
     )
     prompt = (
-        "You are a strict financial receipt OCR verifier for Uzbekistan card-to-card (P2P) payments.\n"
-        "Inspect the attached image or PDF receipt carefully — it may come from any payment app or bank "
-        "(e.g., Payme, Click, Hamkorbank, Paynet, TBC, Anorbank, Kapitalbank, Ipak Yuli, Apelsin, Xazna, etc.) "
-        "in Uzbek (Latin/Cyrillic), Russian, or English.\n"
-        "Extract ONLY facts visibly printed on the receipt. Never guess missing digits.\n"
-        f"Context (do NOT copy blindly if the receipt shows different values): {expect_hint}\n"
-        "Set tampering_detected=true if the image looks digitally edited, has mismatched fonts/alignments on numbers, "
-        "looks like a fake overlay, or is not a real payment receipt."
+        "You are a strict financial document classifier & OCR verifier for AutoBI Studio.\n"
+        "First classify the attached image or PDF into `document_category`:\n"
+        "1. `payment_receipt`: ONLY a single P2P/card/wallet payment check or transfer confirmation (e.g. Payme, Click, Paynet, Hamkorbank, TBC, Anorbank, Kapitalbank, Ipak Yuli, Xazna, Humo) showing a single payment amount, status, and sender/recipient card or merchant.\n"
+        "2. `business_data_table`: A multi-row spreadsheet, 1C/ERP export, sales/inventory/HR/marketing table, financial statement, or multi-row bank statement PDF intended for BI analytics (set `is_payment_receipt=false`, `has_extractable_table=true`).\n"
+        "3. `other`: An unrelated image, selfie, blank file, or plain text document without structured data or payment check (set `is_payment_receipt=false`).\n"
+        "Extract ONLY facts visibly printed on the file. Never guess missing digits.\n"
+        f"Context (do NOT copy blindly if the document shows different values): {expect_hint}\n"
+        "Set tampering_detected=true if a receipt looks digitally edited, has mismatched fonts/alignments on numbers, or fake overlays."
     )
 
     media_type = "document" if mime_type == "application/pdf" else "image"
@@ -471,6 +517,87 @@ def verify_receipt_with_gemini(
         "available": False,
         "ocr_status": "manual_review_ocr_error",
         "reason": f"OCR analysis could not complete ({type(last_exc).__name__ if last_exc else 'Error'}); queued for admin review.",
+    }
+
+
+def extract_table_csv_from_pdf_with_gemini(
+    file_bytes: bytes,
+    mime_type: str = "application/pdf",
+) -> Tuple[Optional[str], Dict[str, Any]]:
+    """
+    Extract the primary structured tabular dataset from a raw data PDF or table image
+    into clean UTF-8 CSV ready for SelfHealingCleaner & Power BI .pbip modeling.
+    """
+    cfg = get_p2p_config()
+    if not cfg["gemini_api_key"]:
+        return None, {"success": False, "error": "GEMINI_API_KEY is not configured for PDF table extraction."}
+    try:
+        from google import genai
+    except Exception:
+        return None, {"success": False, "error": "google-genai SDK is not installed."}
+
+    prompt = (
+        "Extract the main business data table from this PDF or image.\n"
+        "Preserve all real data rows across pages faithfully in Uzbek, Russian, or English.\n"
+        "Omit decorative page headers, page numbers, and repeating footer boilerplate.\n"
+        "Ensure every row in `rows` has the exact same length as `columns`."
+    )
+    media_type = "document" if mime_type == "application/pdf" else "image"
+    b64_data = base64.b64encode(file_bytes).decode("ascii")
+
+    candidates = []
+    for m in (cfg["gemini_ocr_model"], "gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
+        if m and m not in candidates:
+            candidates.append(m)
+
+    last_exc: Optional[Exception] = None
+    client = genai.Client(api_key=cfg["gemini_api_key"])
+    for model_name in candidates:
+        try:
+            interaction = client.interactions.create(
+                model=model_name,
+                input=[
+                    {"type": "text", "text": prompt},
+                    {"type": media_type, "data": b64_data, "mime_type": mime_type},
+                ],
+                response_format={
+                    "type": "text",
+                    "mime_type": "application/json",
+                    "schema": TABLE_EXTRACT_SCHEMA,
+                },
+                store=False,
+            )
+            raw_out = (interaction.output_text or "").strip()
+            if raw_out.startswith("```"):
+                raw_out = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_out, flags=re.IGNORECASE | re.DOTALL).strip()
+            parsed = json.loads(raw_out)
+            cols = [str(c).strip() or f"col_{i+1}" for i, c in enumerate(parsed.get("columns") or [])]
+            rows = parsed.get("rows") or []
+            if len(cols) < 2 or len(rows) < 1:
+                return None, {"success": False, "error": "Could not extract a multi-column data table from this PDF."}
+            buf = io.StringIO()
+            writer = csv.writer(buf)
+            writer.writerow(cols)
+            for r in rows:
+                if isinstance(r, list):
+                    padded = [str(v) if v is not None else "" for v in r[:len(cols)]]
+                    while len(padded) < len(cols):
+                        padded.append("")
+                    writer.writerow(padded)
+            return buf.getvalue(), {
+                "success": True,
+                "model": model_name,
+                "table_title": str(parsed.get("table_title") or "").strip(),
+                "columns": len(cols),
+                "rows": len(rows),
+            }
+        except Exception as exc:
+            last_exc = exc
+            continue
+
+    return None, {
+        "success": False,
+        "error": f"PDF table extraction failed ({type(last_exc).__name__ if last_exc else 'Error'}).",
     }
 
 

@@ -2082,21 +2082,94 @@ def test_p2p_humo_payments_and_gemini_ocr():
     sig5 = hmac.new(cfg["webhook_secret"].encode("utf-8"), wh5_payload, hashlib.sha256).hexdigest()
     assert client.post("/api/payments/p2p/humo-webhook", data=wh5_payload, content_type="application/json", headers={"X-P2P-Signature": f"sha256={sig5}"}).status_code == 200
 
-    with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "123456789:AABBCCDDEEFFGGHHIIJJKKLLMMNNOOPPQQR"}):
+    with patch.dict(app.config, {"TESTING": True}), \
+         patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "123456789:AABBCCDDEEFFGGHHIIJJKKLLMMNNOOPPQQR"}):
         with patch("telegram_client.download_telegram_file", return_value=(io.BytesIO(tg_check_png), "receipt.png")), \
              patch("web_app.verify_receipt_with_gemini", return_value=mock_5k_ocr), \
-             patch("telegram_client.send_telegram_message"):
+             patch("telegram_client.send_telegram_message") as mock_tg_send:
+            dup_upd_id = int(uuid.uuid4().int % 900000000) + 100000
             tg_photo_res = client.post("/api/telegram/webhook", json={
+                "update_id": dup_upd_id,
                 "message": {
                     "chat": {"id": 5995416710, "type": "private", "first_name": "Shuhrat"},
                     "photo": [{"file_id": "small_1"}, {"file_id": "big_2"}],
                 }
             })
+            # Retried Telegram webhook with identical update_id must be ignored immediately (no duplicate messages!)
+            tg_retry_res = client.post("/api/telegram/webhook", json={
+                "update_id": dup_upd_id,
+                "message": {
+                    "chat": {"id": 5995416710, "type": "private", "first_name": "Shuhrat"},
+                    "photo": [{"file_id": "small_1"}, {"file_id": "big_2"}],
+                }
+            })
+            assert mock_tg_send.call_count == 1
     assert tg_photo_res.status_code == 200
     tg_photo_json = tg_photo_res.get_json()
     assert tg_photo_json["handled"] == "tg_receipt_checked"
     assert abs(tg_photo_json["ocr_amount_uzs"] - 5000.0) < 0.01
     assert tg_photo_json["humo_matched_tx"].startswith("humo_")
+    assert tg_retry_res.status_code == 200 and tg_retry_res.get_json().get("duplicate_update") is True
+
+    # 9. Check PDF vs Raw Business Data PDF routing in BOTH @auto_bibot and Studio /api/upload
+    fake_pdf = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF"
+    mock_data_pdf_clf = {
+        "available": True,
+        "ocr_status": "ok",
+        "model": "gemini-4-hydrogen",
+        "extracted": {
+            "document_category": "business_data_table",
+            "document_summary": "Monthly regional sales breakdown table.",
+            "has_extractable_table": True,
+            "is_payment_receipt": False,
+            "status": "unknown",
+            "amount_uzs": None,
+            "currency": "UZS",
+            "recipient_card_last4": "",
+            "payment_app": "",
+            "transaction_id": "",
+            "confidence": 0.94,
+            "tampering_detected": False,
+        },
+    }
+    mock_csv_text = "order_id,region,total_revenue\n101,Tashkent,450000\n102,Samarkand,320000\n"
+    with patch("web_app.verify_receipt_with_gemini", return_value=mock_data_pdf_clf), \
+         patch("web_app.extract_table_csv_from_pdf_with_gemini", return_value=(mock_csv_text, {"success": True, "columns": 3, "rows": 2})):
+        # Studio /api/upload converts raw data PDF -> full BI payload
+        pdf_up = client.post(
+            "/api/upload",
+            data={"file": (io.BytesIO(fake_pdf), "q4_sales.pdf")},
+            content_type="multipart/form-data",
+            headers=AUTH_HEADERS,
+        )
+        assert pdf_up.status_code == 200
+        pdf_json = pdf_up.get_json()
+        assert pdf_json["success"] is True and pdf_json.get("session_id")
+
+        # @auto_bibot runs AutoBI engine when receiving a raw data PDF
+        with patch.dict(app.config, {"TESTING": True}), \
+             patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "123456789:AABBCCDDEEFFGGHHIIJJKKLLMMNNOOPPQQR"}), \
+             patch("telegram_client.download_telegram_file", return_value=(io.BytesIO(fake_pdf), "q4_sales.pdf")), \
+             patch("telegram_client.dispatch_executive_report") as mock_disp:
+            tg_data_pdf = client.post("/api/telegram/webhook", json={
+                "update_id": dup_upd_id + 1,
+                "message": {
+                    "chat": {"id": 5995416710, "type": "private", "first_name": "Shuhrat"},
+                    "document": {"file_id": "pdf_data_1", "file_name": "q4_sales.pdf"},
+                }
+            })
+            assert tg_data_pdf.status_code == 200 and tg_data_pdf.get_json()["handled"] == "tg_data_pdf_bi"
+            assert mock_disp.call_count == 1
+
+    # Dropping a payment check PDF into Studio /api/upload is safely rejected with 400
+    with patch("web_app.verify_receipt_with_gemini", return_value=mock_5k_ocr):
+        bad_pdf_up = client.post(
+            "/api/upload",
+            data={"file": (io.BytesIO(fake_pdf), "paynet_check.pdf")},
+            content_type="multipart/form-data",
+            headers=AUTH_HEADERS,
+        )
+        assert bad_pdf_up.status_code == 400
 
     print("[PASS] test_p2p_humo_payments_and_gemini_ocr (Humo parser, unique offset, HMAC webhook, Gemini OCR, anti-replay & Telegram approve)")
 
