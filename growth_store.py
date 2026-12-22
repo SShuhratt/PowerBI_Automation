@@ -382,6 +382,7 @@ class GrowthStore:
         notes: str = "",
         trial_used: Optional[bool] = None,
         current_period_end_override: Optional[float] = None,
+        reset_period: bool = False,
         now: Optional[float] = None,
     ) -> Dict[str, Any]:
         ts = float(now) if now is not None else time.time()
@@ -397,7 +398,7 @@ class GrowthStore:
             period_end = None
         elif period_days is not None:
             base = ts
-            if existing.get("current_period_end") and existing["current_period_end"] > ts and st == "active":
+            if not reset_period and existing.get("current_period_end") and existing["current_period_end"] > ts and st == "active":
                 base = existing["current_period_end"]
             period_end = base + (int(period_days) * 86400.0)
         else:
@@ -460,6 +461,8 @@ class GrowthStore:
         reference: str = "",
         lang: str = "en",
         activate_subscription: bool = True,
+        reset_period: bool = False,
+        upgrade_meta: Optional[Dict[str, Any]] = None,
         now: Optional[float] = None,
     ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
         ts = float(now) if now is not None else time.time()
@@ -490,6 +493,8 @@ class GrowthStore:
             "reference": (reference or "").strip(),
             "lang": lang or "en",
         }
+        if upgrade_meta:
+            meta["upgrade"] = dict(upgrade_meta)
         enc_meta = encrypt_json(meta, aad=f"pay:{payment_id}".encode("ascii"))
 
         with self._conn() as conn:
@@ -516,6 +521,7 @@ class GrowthStore:
                 full_name=full_name,
                 lang=lang,
                 notes=f"Payment {payment_id} ({provider})",
+                reset_period=reset_period,
                 now=ts,
             )
 
@@ -1218,6 +1224,13 @@ class GrowthStore:
             "last_ocr_rejection": meta.get("last_ocr_rejection"),
             "approved_by": meta.get("approved_by") or "",
             "admin_note": meta.get("admin_note") or "",
+            "upgrade_action": meta.get("upgrade_action") or "subscribe",
+            "from_plan": meta.get("from_plan") or "starter",
+            "from_cycle": meta.get("from_cycle") or "monthly",
+            "full_amount_usd": float(meta.get("full_amount_usd") or amount_usd),
+            "credit_usd": float(meta.get("credit_usd") or 0.0),
+            "credit_uzs": int(meta.get("credit_uzs") or 0),
+            "reset_period": bool(meta.get("reset_period", True)),
             "created_at": created_at,
             "expires_at": expires_at,
             "updated_at": updated_at,
@@ -1253,6 +1266,13 @@ class GrowthStore:
         full_name: str = "",
         lang: str = "en",
         usd_uzs_rate: float = UZS_DEFAULT_RATE,
+        upgrade_action: str = "subscribe",
+        from_plan: str = "starter",
+        from_cycle: str = "monthly",
+        full_amount_usd: Optional[float] = None,
+        credit_usd: float = 0.0,
+        credit_uzs: int = 0,
+        reset_period: bool = True,
         now: Optional[float] = None,
     ) -> Dict[str, Any]:
         ts = float(now) if now is not None else time.time()
@@ -1288,6 +1308,13 @@ class GrowthStore:
                 "lang": lang or "en",
                 "card_last4": str(card_last4 or "6751")[-4:],
                 "usd_uzs_rate": float(usd_uzs_rate),
+                "upgrade_action": upgrade_action or "subscribe",
+                "from_plan": from_plan or "starter",
+                "from_cycle": from_cycle or "monthly",
+                "full_amount_usd": float(full_amount_usd if full_amount_usd is not None else amount_usd),
+                "credit_usd": float(credit_usd or 0.0),
+                "credit_uzs": int(credit_uzs or 0),
+                "reset_period": bool(reset_period),
             }
             enc_meta = encrypt_json(meta, aad=f"p2p:{intent_id}".encode("ascii"))
             conn.execute(
@@ -1440,11 +1467,23 @@ class GrowthStore:
             paid_uzs = float(intent["ocr_evaluation"]["matched_amount_uzs"])
 
         ref_parts = [f"intent:{intent_id}"]
+        if intent.get("upgrade_action") in ("upgrade_tier", "upgrade_cycle"):
+            ref_parts.append(f"upgrade:{intent.get('from_plan')}->{intent['plan']}")
         if matched_humo_tx_id:
             ref_parts.append(f"humo:{matched_humo_tx_id}")
         if intent.get("receipt_tx_id"):
             ref_parts.append(f"check:{intent['receipt_tx_id']}")
         reference = " ".join(ref_parts)
+
+        upgrade_meta = None
+        if intent.get("upgrade_action") in ("upgrade_tier", "upgrade_cycle", "renew"):
+            upgrade_meta = {
+                "action": intent.get("upgrade_action"),
+                "from_plan": intent.get("from_plan"),
+                "from_cycle": intent.get("from_cycle"),
+                "credit_usd": intent.get("credit_usd", 0.0),
+                "credit_uzs": intent.get("credit_uzs", 0),
+            }
 
         payment, sub = self.record_payment(
             email=intent["email"],
@@ -1459,6 +1498,8 @@ class GrowthStore:
             reference=reference,
             lang=intent["lang"],
             activate_subscription=True,
+            reset_period=bool(intent.get("reset_period", True)),
+            upgrade_meta=upgrade_meta,
         )
 
         self._update_p2p_intent_meta(

@@ -364,12 +364,17 @@
                     ? `<button type="button" class="btn btn-emerald p2p-adm-approve" data-intent-id="${esc(it.intent_id)}" style="padding:4px 8px;font-size:11px;">Approve</button>
                        <button type="button" class="btn btn-secondary p2p-adm-reject" data-intent-id="${esc(it.intent_id)}" style="padding:4px 8px;font-size:11px;">Reject</button>`
                     : esc(it.approved_by || it.payment_id || '—');
+                const isUpg = it.upgrade_action === 'upgrade_tier' || it.upgrade_action === 'upgrade_cycle';
+                const planBadge = isUpg
+                    ? `${esc((it.from_plan || '').toUpperCase())} → <strong>${esc(it.plan.toUpperCase())}</strong> (${it.period_months}m)`
+                      + (it.credit_uzs > 0 ? `<br><span style="font-size:11px;color:var(--accent-emerald);">credit −${Math.round(it.credit_uzs).toLocaleString().replace(/,/g, ' ')} UZS</span>` : '')
+                    : `${esc(it.plan.toUpperCase())} (${it.period_months}m)`;
                 return `
                     <tr>
                         <td style="white-space:nowrap;">${esc(fmtTs(it.created_at))}</td>
                         <td><code>${esc(it.intent_id)}</code></td>
                         <td>${esc(it.email)}</td>
-                        <td>${esc(it.plan.toUpperCase())} (${it.period_months}m)</td>
+                        <td>${planBadge}</td>
                         <td><strong>${Math.round(it.exact_amount_uzs).toLocaleString().replace(/,/g, ' ')} UZS</strong><br><span style="font-size:11px;color:var(--text-muted);">base ${Math.round(it.base_amount_uzs).toLocaleString().replace(/,/g, ' ')}</span></td>
                         <td style="font-size:12px;">${ocrTxt}</td>
                         <td><span class="prep-tag ${it.status === 'paid' ? 'tag-ok' : (it.status === 'rejected' || it.status === 'expired' ? 'tag-warn' : 'tag-muted')}">${esc(it.status)}</span></td>

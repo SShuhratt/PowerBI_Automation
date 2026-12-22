@@ -223,17 +223,47 @@ document.addEventListener('DOMContentLoaded', () => {
                         adminNavLink.style.display = data.is_admin ? 'inline-flex' : 'none';
                     }
                     const trialBadge = document.getElementById('trialPlanBadge');
-                    if (trialBadge && data.subscription) {
+                    const openUpgradeBtn = document.getElementById('openUpgradeBtn');
+                    let suggestedUpgradePlan = 'pro';
+                    let suggestedUpgradeCycle = 'monthly';
+                    if (data.subscription) {
                         const sub = data.subscription;
-                        if (sub.status === 'trialing') {
-                            const d = Math.max(0, Math.ceil(sub.days_left || 0));
-                            trialBadge.textContent = t('badge_trial_active', { plan: (sub.plan || 'Pro').toUpperCase(), days: d });
-                            trialBadge.style.display = 'inline-flex';
-                        } else if (sub.status === 'active' && sub.plan && sub.plan !== 'starter') {
-                            trialBadge.textContent = `★ ${sub.plan.toUpperCase()}`;
-                            trialBadge.style.display = 'inline-flex';
-                        } else {
-                            trialBadge.style.display = 'none';
+                        const curCycle = (sub.billing_cycle === 'annual') ? 'annual' : 'monthly';
+                        if (trialBadge) {
+                            if (sub.status === 'trialing') {
+                                const d = Math.max(0, Math.ceil(sub.days_left || 0));
+                                trialBadge.textContent = t('badge_trial_active', { plan: (sub.plan || 'Pro').toUpperCase(), days: d });
+                                trialBadge.style.display = 'inline-flex';
+                            } else if (sub.status === 'active' && sub.plan && sub.plan !== 'starter') {
+                                trialBadge.textContent = `★ ${sub.plan.toUpperCase()}`;
+                                trialBadge.style.display = 'inline-flex';
+                            } else {
+                                trialBadge.style.display = 'none';
+                            }
+                        }
+                        if (openUpgradeBtn) {
+                            if (sub.status === 'active' && sub.plan === 'pro') {
+                                suggestedUpgradePlan = 'business';
+                                suggestedUpgradeCycle = curCycle;
+                                openUpgradeBtn.textContent = t('btn_upgrade_business') || '⬆ Business';
+                            } else if (sub.status === 'active' && sub.plan === 'business' && curCycle !== 'annual') {
+                                suggestedUpgradePlan = 'business';
+                                suggestedUpgradeCycle = 'annual';
+                                openUpgradeBtn.textContent = t('btn_upgrade_annual') || '⬆ Annual (-20%)';
+                            } else if (sub.status === 'active' && sub.plan === 'business' && curCycle === 'annual') {
+                                suggestedUpgradePlan = 'business';
+                                suggestedUpgradeCycle = 'annual';
+                                openUpgradeBtn.textContent = t('btn_renew_plan') || '↻ Renew';
+                            } else {
+                                suggestedUpgradePlan = 'pro';
+                                suggestedUpgradeCycle = 'monthly';
+                                openUpgradeBtn.textContent = t('btn_upgrade_plan') || '⚡ Upgrade';
+                            }
+                            openUpgradeBtn.style.display = 'inline-flex';
+                            openUpgradeBtn.onclick = () => window.AutoBIP2P && window.AutoBIP2P.openCheckout(suggestedUpgradePlan, suggestedUpgradeCycle);
+                        }
+                        if (trialBadge) {
+                            trialBadge.onclick = () => window.AutoBIP2P && window.AutoBIP2P.openCheckout(suggestedUpgradePlan, suggestedUpgradeCycle);
                         }
                     }
                 }

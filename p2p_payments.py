@@ -23,6 +23,9 @@ from typing import Any, Dict, List, Optional, Tuple
 UZS_DEFAULT_RATE = 12850.0
 TASHKENT_TZ = timezone(timedelta(hours=5))
 
+PLAN_RANK = {"starter": 0, "pro": 1, "business": 2}
+CYCLE_RANK = {"monthly": 0, "annual": 1}
+
 PLAN_BILLING_USD = {
     "pro": {
         "monthly": (19.0, 1),
@@ -268,6 +271,125 @@ def compute_plan_uzs_quote(plan: str, billing_cycle: str = "monthly") -> Dict[st
         "rate_date": str(meta.get("date") or datetime.now(TASHKENT_TZ).strftime("%d.%m.%Y")),
         "rate_provider": str(meta.get("provider") or "Central Bank of Uzbekistan (CBU.uz)"),
         "base_amount_uzs": base_amount_uzs,
+    }
+
+
+def compute_upgrade_quote(
+    current_sub: Optional[Dict[str, Any]],
+    target_plan: str,
+    target_cycle: str = "monthly",
+) -> Dict[str, Any]:
+    """
+    Compute prorated upgrade, renewal, or fresh subscription quote.
+    - Lower-tier active paid subscribers (e.g. Pro -> Business or Monthly -> Annual)
+      receive a cash credit for their unused remaining days and start a fresh period.
+    - Same-tier/same-cycle active subscribers renew by stacking (+30d / +360d).
+    - Mid-period downgrades are blocked cleanly with a helpful message.
+    """
+    base_q = compute_plan_uzs_quote(target_plan, target_cycle)
+    t_plan = base_q["plan"]
+    t_cycle = base_q["billing_cycle"]
+    full_usd = float(base_q["amount_usd"])
+    full_uzs = int(base_q["base_amount_uzs"])
+    usd_rate = float(base_q["usd_uzs_rate"])
+
+    sub = current_sub if isinstance(current_sub, dict) else {}
+    cur_plan = str(sub.get("plan") or "starter").strip().lower()
+    cur_status = str(sub.get("status") or "free").strip().lower()
+    cur_cycle = str(sub.get("billing_cycle") or "monthly").strip().lower()
+    if cur_cycle not in ("monthly", "annual"):
+        cur_cycle = "monthly"
+    raw_days_left = float(sub.get("days_left") or 0.0)
+    cur_end = sub.get("current_period_end")
+    end_str = datetime.fromtimestamp(float(cur_end), tz=timezone.utc).strftime("%Y-%m-%d") if cur_end else ""
+
+    common = {
+        "plan": t_plan,
+        "billing_cycle": t_cycle,
+        "period_months": base_q["period_months"],
+        "from_plan": cur_plan,
+        "from_cycle": cur_cycle,
+        "from_status": cur_status,
+        "remaining_days": round(max(0.0, raw_days_left), 1),
+        "full_amount_usd": full_usd,
+        "full_base_uzs": full_uzs,
+        "usd_uzs_rate": usd_rate,
+        "rate_date": base_q["rate_date"],
+        "rate_provider": base_q["rate_provider"],
+    }
+
+    # Case A: Free, expired, canceled, or trialing -> full price, fresh period
+    if cur_status != "active" or cur_plan not in ("pro", "business"):
+        return {
+            **common,
+            "allowed": True,
+            "action": "trial_upgrade" if cur_status == "trialing" else "subscribe",
+            "error": "",
+            "credit_usd": 0.0,
+            "credit_uzs": 0,
+            "amount_usd": full_usd,
+            "base_amount_uzs": full_uzs,
+            "reset_period": True,
+        }
+
+    # Case B: Active paid downgrade blocked mid-period
+    t_rank = PLAN_RANK.get(t_plan, 0)
+    c_rank = PLAN_RANK.get(cur_plan, 0)
+    t_c_rank = CYCLE_RANK.get(t_cycle, 0)
+    c_c_rank = CYCLE_RANK.get(cur_cycle, 0)
+
+    if t_rank < c_rank or (t_rank == c_rank and t_c_rank < c_c_rank):
+        suffix = f" through {end_str}" if end_str else ""
+        return {
+            **common,
+            "allowed": False,
+            "action": "downgrade_blocked",
+            "error": f"Your {cur_plan.capitalize()} ({cur_cycle}) plan is active{suffix}. Contact support@autobi.uz to schedule a downgrade.",
+            "credit_usd": 0.0,
+            "credit_uzs": 0,
+            "amount_usd": full_usd,
+            "base_amount_uzs": full_uzs,
+            "reset_period": False,
+        }
+
+    # Case D: Active paid renewal (same plan and same cycle) -> extend existing period
+    if t_rank == c_rank and t_c_rank == c_c_rank:
+        return {
+            **common,
+            "allowed": True,
+            "action": "renew",
+            "error": "",
+            "credit_usd": 0.0,
+            "credit_uzs": 0,
+            "amount_usd": full_usd,
+            "base_amount_uzs": full_uzs,
+            "reset_period": False,
+        }
+
+    # Case C: Active paid upgrade (pro -> business, or monthly -> annual) -> prorated credit
+    cur_total_days = 365.0 if cur_cycle == "annual" else 30.0
+    cur_full_usd = float(PLAN_BILLING_USD.get(cur_plan, {}).get(cur_cycle, (19.0, 1))[0])
+    remaining_days = max(0.0, min(cur_total_days, raw_days_left))
+    credit_usd = round((remaining_days / cur_total_days) * cur_full_usd, 2)
+    if credit_usd >= full_usd - 1.0:
+        credit_usd = round(max(0.0, full_usd - 1.0), 2)
+    net_usd = max(1.0, round(full_usd - credit_usd, 2))
+    credit_uzs = int(round((credit_usd * usd_rate) / 1000.0) * 1000)
+    net_base_uzs = max(10000, int(round((net_usd * usd_rate) / 1000.0) * 1000))
+    if credit_uzs >= full_uzs:
+        credit_uzs = max(0, full_uzs - net_base_uzs)
+
+    action = "upgrade_tier" if t_rank > c_rank else "upgrade_cycle"
+    return {
+        **common,
+        "allowed": True,
+        "action": action,
+        "error": "",
+        "credit_usd": credit_usd,
+        "credit_uzs": credit_uzs,
+        "amount_usd": net_usd,
+        "base_amount_uzs": net_base_uzs,
+        "reset_period": True,
     }
 
 

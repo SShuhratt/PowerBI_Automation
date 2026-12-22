@@ -1,8 +1,8 @@
 /**
- * p2p_checkout.js - Temporary Personal Humo Card P2P Checkout + Gemini Receipt OCR
- * Supports live CBU.uz UZS conversion (rounded to 1,000 UZS + unique 100-999 offset),
- * 1-click copy, drag-and-drop receipt upload, real-time Gemini OCR feedback,
- * and automatic status polling until @HUMOcardbot or admin confirms activation.
+ * p2p_checkout.js - Humo Card P2P Checkout, Plan Upgrade & Proration + Gemini Receipt OCR
+ * Fetches personalized upgrade/renewal options from /api/subscription/upgrade-options,
+ * credits unused days on lower-tier paid plans (e.g. Pro -> Business or Monthly -> Annual),
+ * supports 1-click copy, receipt OCR verification, and live @HUMOcardbot polling.
  */
 (function () {
     'use strict';
@@ -12,7 +12,8 @@
     let countdownTimer = null;
     let currentPlan = 'pro';
     let currentCycle = 'monthly';
-    let quoteCache = null;
+    let optionsData = null;
+    let isAuthed = false;
 
     function t(key, fallback) {
         if (window.AutoBIi18n && typeof window.AutoBIi18n.t === 'function') {
@@ -81,10 +82,14 @@
     }
 
     function updateStepView(stepName) {
-        ['p2pStepAuth', 'p2pStepPay', 'p2pStepSuccess'].forEach((id) => {
+        ['p2pStepConfirm', 'p2pStepAuth', 'p2pStepPay', 'p2pStepSuccess'].forEach((id) => {
             const el = document.getElementById(id);
             if (el) el.style.display = (id === stepName) ? 'block' : 'none';
         });
+        const picker = document.getElementById('p2pPlanPicker');
+        if (picker) {
+            picker.style.display = (stepName === 'p2pStepConfirm' || stepName === 'p2pStepAuth') ? 'flex' : 'none';
+        }
     }
 
     function getSelectedBillingCycle() {
@@ -92,25 +97,95 @@
         return (activeBtn && activeBtn.getAttribute('data-billing')) || 'monthly';
     }
 
-    async function loadQuotes() {
+    async function loadUpgradeOptions() {
         try {
-            const res = await fetch('/api/payments/p2p/quote');
+            const res = await fetch('/api/subscription/upgrade-options');
             if (!res.ok) return null;
             const json = await res.json();
-            if (json.success) quoteCache = json;
-            return quoteCache;
+            if (json.success) {
+                optionsData = json;
+                isAuthed = Boolean(json.authenticated);
+            }
+            return optionsData;
         } catch (_) {
             return null;
         }
     }
 
-    function renderQuoteSummary() {
-        if (!quoteCache || !quoteCache.quotes) return;
-        const q = quoteCache.quotes[currentPlan]?.[currentCycle];
+    function renderCurrentBanner() {
+        const banner = document.getElementById('p2pCurrentPlanBanner');
+        if (!banner) return;
+        const sub = optionsData?.current_subscription;
+        if (!isAuthed || !sub || sub.status === 'free' || !sub.plan || sub.plan === 'starter') {
+            banner.style.display = 'none';
+            return;
+        }
+        const days = Math.max(0, Math.ceil(sub.days_left || 0));
+        const lbl = sub.status === 'trialing'
+            ? `${sub.plan.toUpperCase()} Trial · ${days}d`
+            : `${sub.plan.toUpperCase()} (${sub.billing_cycle}) · ${days}d`;
+        banner.textContent = `${t('p2p_current_plan', 'Current plan')}: ${lbl}`;
+        banner.style.display = 'block';
+    }
+
+    function syncPickerButtons() {
+        document.querySelectorAll('.p2p-picker-btn[data-picker-plan]').forEach((b) => {
+            const p = b.getAttribute('data-picker-plan');
+            b.classList.toggle('active', p === currentPlan);
+        });
+        document.querySelectorAll('.p2p-picker-btn[data-picker-cycle]').forEach((b) => {
+            const c = b.getAttribute('data-picker-cycle');
+            b.classList.toggle('active', c === currentCycle);
+        });
+    }
+
+    function renderSelectedQuote() {
+        syncPickerButtons();
+        renderCurrentBanner();
+        showErr('');
+
+        const q = optionsData?.options?.[currentPlan]?.[currentCycle];
+        const startBtn = document.getElementById('p2pStartTransferBtn');
+        const proBox = document.getElementById('p2pProrationBox');
+        const titleEl = document.getElementById('p2pDialogTitle');
+
         if (!q) return;
-        setElText('p2pSummaryPlan', `${currentPlan.toUpperCase()} · ${currentCycle === 'annual' ? t('price_annual', 'Annual') : t('price_monthly', 'Monthly')}`);
-        setElText('p2pSummaryUsd', `$${q.amount_usd.toFixed(0)}`);
+
+        if (titleEl) {
+            if (q.action === 'upgrade_tier' || q.action === 'upgrade_cycle') {
+                titleEl.textContent = t('p2p_upgrade_title', 'Upgrade your plan with prorated credit');
+            } else if (q.action === 'renew') {
+                titleEl.textContent = t('p2p_renew_title', 'Renew your AutoBI Studio plan');
+            } else {
+                titleEl.textContent = t('p2p_title', 'Upgrade your AutoBI Studio plan');
+            }
+        }
+
+        const actionLabel = q.action === 'renew' ? ' · Renew' : (q.action === 'upgrade_tier' || q.action === 'upgrade_cycle' ? ' · Upgrade' : '');
+        setElText('p2pSummaryPlan', `${currentPlan.toUpperCase()} · ${currentCycle === 'annual' ? t('price_annual', 'Annual') : t('price_monthly', 'Monthly')}${actionLabel}`);
+        setElText('p2pSummaryUsd', `$${Number(q.amount_usd).toFixed(q.credit_usd > 0 ? 2 : 0)}`);
         setElText('p2pSummaryUzs', `≈ ${fmtUzs(q.base_amount_uzs)}`);
+
+        if (proBox) {
+            if (Number(q.credit_usd || 0) > 0) {
+                setElText('p2pRegularUsd', `$${Number(q.full_amount_usd).toFixed(2)}`);
+                setElText('p2pCreditAmt', `−$${Number(q.credit_usd).toFixed(2)} (−${fmtUzs(q.credit_uzs)})`);
+                setElText('p2pNetToday', `$${Number(q.amount_usd).toFixed(2)} · ≈ ${fmtUzs(q.base_amount_uzs)}`);
+                proBox.style.display = 'block';
+            } else {
+                proBox.style.display = 'none';
+            }
+        }
+
+        if (!q.allowed) {
+            showErr(q.error || t('p2p_downgrade_blocked', 'Mid-period downgrade is not available. Contact support@autobi.uz.'));
+            if (startBtn) startBtn.disabled = true;
+        } else if (startBtn) {
+            startBtn.disabled = false;
+            startBtn.textContent = (q.action === 'upgrade_tier' || q.action === 'upgrade_cycle')
+                ? t('p2p_start_upgrade', 'Pay upgrade difference via Humo →')
+                : (q.action === 'renew' ? t('p2p_start_renew', 'Renew via Humo transfer →') : t('p2p_start_transfer', 'Continue to Humo transfer →'));
+        }
     }
 
     function startCountdown(expiresAtSec) {
@@ -161,14 +236,29 @@
         }
     }
 
+    function showSuccess(intent) {
+        stopTimers();
+        const prefix = (intent.upgrade_action === 'upgrade_tier' || intent.upgrade_action === 'upgrade_cycle')
+            ? `${(intent.from_plan || '').toUpperCase()} → `
+            : '';
+        setElText('p2pSuccessPlan', `${prefix}${intent.plan.toUpperCase()} (${intent.period_months}m)`);
+        setElText('p2pSuccessReceipt', intent.payment_id || intent.intent_id);
+        updateStepView('p2pStepSuccess');
+        // Refresh Studio badge if on /studio
+        if (document.getElementById('trialPlanBadge')) {
+            setTimeout(() => window.location.reload(), 2400);
+        }
+    }
+
     function renderIntent(data) {
         const it = data.intent;
         activeIntent = it;
         const cardNum = data.card_number || data.card_masked || `9860 •••• •••• ${it.card_last4}`;
         setElText('p2pCardNumber', cardNum);
-        setElText('p2pCardHolder', data.card_holder || 'AutoBI Studio');
+        setElText('p2pCardHolder', data.card_holder || 'Shuhrat Odilbekov');
         setElText('p2pExactAmount', fmtUzs(it.exact_amount_uzs));
-        setElText('p2pBaseAmountHint', `${t('p2p_base_hint', 'Base price')}: ${fmtUzs(it.base_amount_uzs)} · ${t('p2p_offset_hint', 'Unique code')}: +${it.offset_uzs} UZS`);
+        const creditPart = it.credit_uzs > 0 ? ` · ${t('p2p_credit_applied', 'credit')} −${fmtUzs(it.credit_uzs)}` : '';
+        setElText('p2pBaseAmountHint', `${t('p2p_base_hint', 'Base price')}: ${fmtUzs(it.base_amount_uzs)} · ${t('p2p_offset_hint', 'Unique code')}: +${it.offset_uzs} UZS${creditPart}`);
         setElText('p2pIntentCode', it.intent_id);
 
         const copyCardBtn = document.getElementById('p2pCopyCardBtn');
@@ -186,10 +276,7 @@
         renderReceiptFeedback(it.status, it.ocr_summary, it.last_ocr_rejection);
 
         if (it.status === 'paid') {
-            stopTimers();
-            setElText('p2pSuccessPlan', `${it.plan.toUpperCase()} (${it.period_months}m)`);
-            setElText('p2pSuccessReceipt', it.payment_id || it.intent_id);
-            updateStepView('p2pStepSuccess');
+            showSuccess(it);
             return;
         }
         updateStepView('p2pStepPay');
@@ -212,10 +299,7 @@
                 activeIntent = json.intent;
                 renderReceiptFeedback(json.intent.status, json.intent.ocr_summary, json.intent.last_ocr_rejection);
                 if (json.intent.status === 'paid') {
-                    stopTimers();
-                    setElText('p2pSuccessPlan', `${json.intent.plan.toUpperCase()} (${json.intent.period_months}m)`);
-                    setElText('p2pSuccessReceipt', json.intent.payment_id || json.intent.intent_id);
-                    updateStepView('p2pStepSuccess');
+                    showSuccess(json.intent);
                 }
             } catch (_) {}
         }, 4000);
@@ -223,8 +307,8 @@
 
     async function createIntent(authPayload) {
         showErr('');
-        const btn = document.getElementById('p2pContinueBtn');
-        if (btn) btn.disabled = true;
+        const btns = [document.getElementById('p2pContinueBtn'), document.getElementById('p2pStartTransferBtn')];
+        btns.forEach((b) => { if (b) b.disabled = true; });
         try {
             const body = Object.assign({
                 plan: currentPlan,
@@ -247,7 +331,7 @@
             showErr('Network error: ' + err.message);
             return false;
         } finally {
-            if (btn) btn.disabled = false;
+            btns.forEach((b) => { if (b) b.disabled = false; });
         }
     }
 
@@ -257,7 +341,7 @@
         const btn = document.getElementById('p2pUploadReceiptBtn');
         const label = document.getElementById('p2pReceiptFileLabel');
         if (label) label.textContent = file.name;
-        if (btn) { btn.disabled = true; btn.textContent = t('p2p_ocr_checking', 'Analyzing receipt with Gemini OCR...'); }
+        if (btn) { btn.disabled = true; btn.textContent = t('p2p_ocr_checking', 'Analyzing receipt...'); }
         try {
             const fd = new FormData();
             fd.append('file', file);
@@ -275,10 +359,7 @@
                 );
             }
             if (json.status === 'paid' || json.auto_activated) {
-                stopTimers();
-                setElText('p2pSuccessPlan', `${activeIntent.plan.toUpperCase()} (${activeIntent.period_months}m)`);
-                setElText('p2pSuccessReceipt', activeIntent.payment_id || activeIntent.intent_id);
-                updateStepView('p2pStepSuccess');
+                showSuccess(activeIntent);
             } else if (!res.ok && !json.intent) {
                 showErr(json.error || 'Upload failed.');
             }
@@ -287,7 +368,7 @@
         } finally {
             if (btn) {
                 btn.disabled = false;
-                btn.textContent = t('p2p_upload_btn', 'Verify Payment Check');
+                btn.textContent = t('p2p_upload_btn', 'Verify payment check');
             }
         }
     }
@@ -301,25 +382,19 @@
         showErr('');
         stopTimers();
 
-        await loadQuotes();
-        renderQuoteSummary();
-
-        // Check if already logged in via /api/trial/eligibility (lightweight auth check)
-        let isAuthed = false;
-        try {
-            const res = await fetch('/api/trial/eligibility');
-            if (res.ok) {
-                const json = await res.json();
-                isAuthed = Boolean(json.authenticated);
-            }
-        } catch (_) {}
+        await loadUpgradeOptions();
+        // Auto-suggest next higher tier if caller didn't override for an active paid Pro user
+        const curSub = optionsData?.current_subscription;
+        if (curSub && curSub.status === 'active' && curSub.plan === 'pro' && currentPlan === 'pro' && currentCycle === (curSub.billing_cycle || 'monthly') && !billingCycle) {
+            currentPlan = 'business';
+        }
+        renderSelectedQuote();
 
         if (typeof dlg.showModal === 'function') dlg.showModal();
         else dlg.setAttribute('open', 'open');
 
         if (isAuthed) {
-            updateStepView('p2pStepPay');
-            await createIntent({});
+            updateStepView('p2pStepConfirm');
         } else {
             updateStepView('p2pStepAuth');
         }
@@ -346,6 +421,23 @@
                 e.preventDefault();
                 openCheckout(cta.getAttribute('data-p2p-plan'), getSelectedBillingCycle());
             });
+        });
+
+        document.querySelectorAll('.p2p-picker-btn[data-picker-plan]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                currentPlan = btn.getAttribute('data-picker-plan');
+                renderSelectedQuote();
+            });
+        });
+        document.querySelectorAll('.p2p-picker-btn[data-picker-cycle]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                currentCycle = btn.getAttribute('data-picker-cycle');
+                renderSelectedQuote();
+            });
+        });
+
+        document.getElementById('p2pStartTransferBtn')?.addEventListener('click', () => {
+            createIntent({});
         });
 
         document.getElementById('p2pAuthForm')?.addEventListener('submit', async (e) => {

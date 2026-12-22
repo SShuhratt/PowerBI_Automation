@@ -2195,6 +2195,104 @@ def test_p2p_humo_payments_and_gemini_ocr():
     print("[PASS] test_p2p_humo_payments_and_gemini_ocr (Humo parser, unique offset, HMAC webhook, Gemini OCR, anti-replay & Telegram approve)")
 
 
+def test_plan_upgrade_proration_and_flow():
+    """Verify prorated tier/cycle upgrades, renewal stacking, downgrade blocking, and Studio upgrade UI."""
+    import hmac
+    import hashlib
+    import json
+    import time
+    import uuid
+    from growth_store import growth_store
+    from p2p_payments import get_p2p_config
+
+    now = time.time()
+    client = app.test_client()
+
+    # 1. Studio / Mini App renders shared upgrade modal and Upgrade header button
+    studio_html = client.get("/studio").data.decode("utf-8")
+    assert "openUpgradeBtn" in studio_html
+    assert "p2pCheckoutDialog" in studio_html
+    assert "p2p_checkout.js" in studio_html
+
+    # Zero 'uzum' wording in new upgrade modal or i18n keys
+    with open("templates/_p2p_checkout_modal.html", "r", encoding="utf-8") as f:
+        assert "uzum" not in f.read().lower()
+
+    # 2. Register user & place them on active Pro Monthly with 15 days remaining
+    email = f"upg_{uuid.uuid4().hex[:6]}@corp.uz"
+    reg = client.post("/api/auth/register", json={"full_name": "Dilshod", "email": email, "password": "Password123!"})
+    assert reg.status_code == 200
+    growth_store.upsert_subscription(
+        email=email,
+        plan="pro",
+        status="active",
+        billing_cycle="monthly",
+        current_period_end_override=now + 15.0 * 86400.0,
+        now=now,
+    )
+
+    # 3. Query /api/subscription/upgrade-options
+    opt_res = client.get("/api/subscription/upgrade-options")
+    assert opt_res.status_code == 200
+    opts = opt_res.get_json()["options"]
+    bm = opts["business"]["monthly"]
+    pa = opts["pro"]["annual"]
+    pm = opts["pro"]["monthly"]
+
+    assert bm["allowed"] is True and bm["action"] == "upgrade_tier"
+    assert 8.0 <= bm["credit_usd"] <= 10.5
+    assert bm["amount_usd"] < 52.0
+    assert bm["base_amount_uzs"] < bm["full_base_uzs"]
+    assert bm["reset_period"] is True
+
+    assert pa["allowed"] is True and pa["action"] == "upgrade_cycle"
+    assert 8.0 <= pa["credit_usd"] <= 10.5
+
+    assert pm["allowed"] is True and pm["action"] == "renew"
+    assert pm["credit_usd"] == 0.0 and pm["reset_period"] is False
+
+    # 4. Upgrade Pro Monthly -> Business Monthly via Humo P2P intent + webhook
+    it_res = client.post("/api/payments/p2p/intent", json={"plan": "business", "billing_cycle": "monthly"})
+    assert it_res.status_code == 200
+    it = it_res.get_json()["intent"]
+    assert it["upgrade_action"] == "upgrade_tier"
+    assert it["from_plan"] == "pro"
+    assert it["credit_uzs"] > 0
+
+    cfg = get_p2p_config()
+    amt_fmt = f"{it['exact_amount_uzs']:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    wh_payload = json.dumps({
+        "text": f"🎉 To'ldirish\n➕ {amt_fmt} UZS\n📍 PAYME {uuid.uuid4().hex[:6]}\n💳 HUMOCARD *{cfg['card_last4']}\n🕓 15:10 22.12.2026",
+    }).encode("utf-8")
+    sig = hmac.new(cfg["webhook_secret"].encode("utf-8"), wh_payload, hashlib.sha256).hexdigest()
+    wh = client.post("/api/payments/p2p/humo-webhook", data=wh_payload, content_type="application/json", headers={"X-P2P-Signature": f"sha256={sig}"})
+    assert wh.status_code == 200 and wh.get_json()["matched"] is True
+
+    sub_after = growth_store.get_subscription(email)
+    assert sub_after["status"] == "active" and sub_after["plan"] == "business"
+    # Fresh ~30 day period (not stacked 45 days)
+    assert 28.0 <= sub_after["days_left"] <= 31.0
+
+    # Payment reference records upgrade transition
+    pays = growth_store.get_admin_payments({"range": "all"})["payments"]
+    upg_pay = next(p for p in pays if p["email"] == email)
+    assert "upgrade:pro->business" in upg_pay["reference"]
+
+    # 5. Mid-period downgrade Business -> Pro is blocked cleanly (400)
+    down = client.post("/api/payments/p2p/intent", json={"plan": "pro", "billing_cycle": "monthly"})
+    assert down.status_code == 400
+    assert down.get_json()["action"] == "downgrade_blocked"
+
+    # 6. Same-tier renewal stacks existing period (+30 days)
+    end_before = sub_after["current_period_end"]
+    _, renewed_sub = growth_store.record_payment(
+        email=email, plan="business", amount_usd=59.0, period_months=1, reset_period=False, now=time.time()
+    )
+    assert abs((renewed_sub["current_period_end"] - end_before) - (30 * 86400.0)) < 5.0
+
+    print("[PASS] test_plan_upgrade_proration_and_flow (Prorated Pro->Business, cycle upgrade, renewal stack, downgrade block & Studio UI)")
+
+
 if __name__ == "__main__":
     test_auth_flow()
     test_index_route()
@@ -2215,6 +2313,7 @@ if __name__ == "__main__":
     test_realtime_events_and_exit_intent_trial()
     test_custom_error_pages_and_api_json_errors()
     test_p2p_humo_payments_and_gemini_ocr()
+    test_plan_upgrade_proration_and_flow()
     test_api_sample()
     test_api_upload_csv()
     test_session_persistence()

@@ -283,6 +283,8 @@ def send_payment_thanks_email(
     payment_id: str = "",
     full_name: str = "",
     lang: str = "en",
+    upgraded_from: str = "",
+    credit_uzs: float = 0.0,
 ) -> Dict[str, Any]:
     lg = _norm_lang(lang)
     base_url = get_email_config()["public_base_url"]
@@ -294,24 +296,45 @@ def send_payment_thanks_email(
     safe_amt = html.escape(amt_str)
     safe_pid = html.escape(payment_id or "—")
 
+    from_clean = str(upgraded_from or "").strip().lower()
+    is_paid_upgrade = from_clean in ("pro", "business")
+    from_lbl = from_clean.capitalize()
+    credit_str = f"{int(round(credit_uzs)):,} so'm".replace(",", " ") if credit_uzs > 0 else ""
+
+    upg_en = (
+        f"<p><strong>Plan upgraded:</strong> {from_lbl} → {plan_lbl}"
+        + (f" (prorated credit applied: <strong>{html.escape(credit_str)}</strong>).</p>" if credit_str else ".</p>")
+        if is_paid_upgrade else ""
+    )
+    upg_ru = (
+        f"<p><strong>Тариф повышен:</strong> {from_lbl} → {plan_lbl}"
+        + (f" (учтен остаток периода: <strong>{html.escape(credit_str)}</strong>).</p>" if credit_str else ".</p>")
+        if is_paid_upgrade else ""
+    )
+    upg_uz = (
+        f"<p><strong>Tarif yangilandi:</strong> {from_lbl} → {plan_lbl}"
+        + (f" (foydalanilmagan kunlar chegirmasi: <strong>{html.escape(credit_str)}</strong>).</p>" if credit_str else ".</p>")
+        if is_paid_upgrade else ""
+    )
+
     copy = {
         "en": (
             f"Thank you for upgrading to AutoBI {plan_lbl}!",
-            f"<p>Hi <strong>{safe_name}</strong>,</p><p>Thank you for your payment of <strong>{safe_amt}</strong> (Receipt: <code>{safe_pid}</code>). Your <strong>AutoBI {plan_lbl}</strong> subscription is active through <strong>{end_str}</strong>.</p><p>We’ll send you a friendly reminder before your next renewal date.</p>",
+            f"<p>Hi <strong>{safe_name}</strong>,</p>{upg_en}<p>Thank you for your payment of <strong>{safe_amt}</strong> (Receipt: <code>{safe_pid}</code>). Your <strong>AutoBI {plan_lbl}</strong> subscription is active through <strong>{end_str}</strong>.</p><p>We’ll send you a friendly reminder before your next renewal date.</p>",
             f"Thank you {name_disp}! Payment {safe_amt} received ({safe_pid}). AutoBI {plan_lbl} active until {end_str}.",
             "Go to My Workspace →",
             "Thank you for supporting AutoBI Studio.",
         ),
         "ru": (
             f"Спасибо за оплату подписки AutoBI {plan_lbl}!",
-            f"<p>Здравствуйте, <strong>{safe_name}</strong>!</p><p>Благодарим за оплату <strong>{safe_amt}</strong> (квитанция: <code>{safe_pid}</code>). Подписка <strong>AutoBI {plan_lbl}</strong> активна до <strong>{end_str}</strong>.</p><p>Мы заранее напомним вам о следующем продлении.</p>",
+            f"<p>Здравствуйте, <strong>{safe_name}</strong>!</p>{upg_ru}<p>Благодарим за оплату <strong>{safe_amt}</strong> (квитанция: <code>{safe_pid}</code>). Подписка <strong>AutoBI {plan_lbl}</strong> активна до <strong>{end_str}</strong>.</p><p>Мы заранее напомним вам о следующем продлении.</p>",
             f"Спасибо, {name_disp}! Оплата {safe_amt} ({safe_pid}) получена. Подписка {plan_lbl} активна до {end_str}.",
             "Перейти в студию →",
             "Спасибо, что выбрали AutoBI Studio.",
         ),
         "uz": (
             f"AutoBI {plan_lbl} obunangiz uchun rahmat!",
-            f"<p>Assalomu alaykum, <strong>{safe_name}</strong>!</p><p><strong>{safe_amt}</strong> miqdoridagi to‘lovingiz uchun rahmat (kvitansiya: <code>{safe_pid}</code>). <strong>AutoBI {plan_lbl}</strong> obunangiz <strong>{end_str}</strong> sanasigacha faol.</p><p>Muddat tugashidan oldin sizga eslatma xabarini yuboramiz.</p>",
+            f"<p>Assalomu alaykum, <strong>{safe_name}</strong>!</p>{upg_uz}<p><strong>{safe_amt}</strong> miqdoridagi to‘lovingiz uchun rahmat (kvitansiya: <code>{safe_pid}</code>). <strong>AutoBI {plan_lbl}</strong> obunangiz <strong>{end_str}</strong> sanasigacha faol.</p><p>Muddat tugashidan oldin sizga eslatma xabarini yuboramiz.</p>",
             f"Rahmat, {name_disp}! To'lov {safe_amt} ({safe_pid}) qabul qilindi. AutoBI {plan_lbl} {end_str} gacha faol.",
             "Ish maydoniga o‘tish →",
             "AutoBI Studio’ni tanlaganingiz uchun tashakkur.",
@@ -325,7 +348,7 @@ def send_payment_thanks_email(
         html_doc,
         text_body,
         email_type="payment_thanks",
-        meta={"plan": plan, "amount_usd": amount_usd, "currency": currency, "payment_id": payment_id, "lang": lg},
+        meta={"plan": plan, "amount_usd": amount_usd, "currency": currency, "payment_id": payment_id, "lang": lg, "upgraded_from": from_clean if is_paid_upgrade else ""},
     )
 
 

@@ -44,6 +44,7 @@ from email_service import (
 from p2p_payments import (
     get_p2p_config,
     compute_plan_uzs_quote,
+    compute_upgrade_quote,
     parse_humobot_message,
     verify_receipt_with_gemini,
     evaluate_receipt_against_intent,
@@ -3594,6 +3595,11 @@ def _trigger_p2p_paid_notifications(
     """Fire Brevo thank-you receipt email and optional Telegram admin confirmation."""
     if payment:
         try:
+            upgraded_from = (
+                intent.get("from_plan", "")
+                if intent.get("upgrade_action") in ("upgrade_tier", "upgrade_cycle")
+                else ""
+            )
             send_email_async(
                 send_payment_thanks_email,
                 intent["email"],
@@ -3605,6 +3611,8 @@ def _trigger_p2p_paid_notifications(
                 payment_id=payment["payment_id"],
                 full_name=intent.get("full_name", ""),
                 lang=intent.get("lang", "en"),
+                upgraded_from=upgraded_from,
+                credit_uzs=float(intent.get("credit_uzs") or 0.0),
             )
         except Exception:
             pass
@@ -3644,6 +3652,12 @@ def _public_intent_view(intent: Dict[str, Any]) -> Dict[str, Any]:
         "card_last4": intent["card_last4"],
         "status": intent["status"],
         "payment_id": intent["payment_id"],
+        "upgrade_action": intent.get("upgrade_action") or "subscribe",
+        "from_plan": intent.get("from_plan") or "starter",
+        "from_cycle": intent.get("from_cycle") or "monthly",
+        "full_amount_usd": float(intent.get("full_amount_usd") or intent["amount_usd"]),
+        "credit_usd": float(intent.get("credit_usd") or 0.0),
+        "credit_uzs": int(intent.get("credit_uzs") or 0),
         "expires_at": intent["expires_at"],
         "created_at": intent["created_at"],
         "ocr_status": intent.get("ocr_status") or "",
@@ -3687,9 +3701,41 @@ def p2p_quote():
     }))
 
 
+@app.route("/api/subscription/upgrade-options", methods=["GET"])
+def subscription_upgrade_options():
+    """Return personalized prorated upgrade, renewal, and billing-cycle options for the current user."""
+    cfg = get_p2p_config()
+    user = get_current_user()
+    cur_sub = growth_store.get_subscription(user) if user else None
+    options = {
+        "pro": {
+            "monthly": compute_upgrade_quote(cur_sub, "pro", "monthly"),
+            "annual": compute_upgrade_quote(cur_sub, "pro", "annual"),
+        },
+        "business": {
+            "monthly": compute_upgrade_quote(cur_sub, "business", "monthly"),
+            "annual": compute_upgrade_quote(cur_sub, "business", "annual"),
+        },
+    }
+    return jsonify(sanitize_for_json({
+        "success": True,
+        "authenticated": bool(user),
+        "user": user or "",
+        "current_subscription": cur_sub,
+        "options": options,
+        "card_configured": cfg["card_configured"],
+        "card_last4": cfg["card_last4"],
+        "card_masked": cfg["card_masked"],
+        "card_holder": cfg["card_holder"],
+        "use_unique_offset": cfg["use_unique_offset"],
+        "ocr_configured": cfg["ocr_configured"],
+        "ttl_minutes": cfg["intent_ttl_minutes"],
+    }))
+
+
 @app.route("/api/payments/p2p/intent", methods=["POST"])
 def p2p_create_intent():
-    """Create a pending Humo P2P payment intent with unique 100-999 UZS offset."""
+    """Create a pending Humo P2P payment intent (with prorated upgrade credit when applicable)."""
     data = request.get_json(silent=True) or {}
     plan = str(data.get("plan") or "pro").strip().lower()
     billing_cycle = str(data.get("billing_cycle") or "monthly").strip().lower()
@@ -3697,7 +3743,7 @@ def p2p_create_intent():
     full_name = (data.get("full_name") or "").strip()
 
     try:
-        quote = compute_plan_uzs_quote(plan, billing_cycle)
+        compute_plan_uzs_quote(plan, billing_cycle)
     except ValueError as ve:
         return jsonify({"success": False, "error": str(ve)}), 400
 
@@ -3728,6 +3774,15 @@ def p2p_create_intent():
     if is_new_user:
         send_email_async(send_welcome_email, user, full_name=full_name, lang=lang)
 
+    cur_sub = growth_store.get_subscription(user)
+    quote = compute_upgrade_quote(cur_sub, plan, billing_cycle)
+    if not quote.get("allowed"):
+        return jsonify({
+            "success": False,
+            "error": quote.get("error") or "Plan change is not available.",
+            "action": quote.get("action") or "downgrade_blocked",
+        }), 400
+
     cfg = get_p2p_config()
     intent = growth_store.create_p2p_intent(
         email=user,
@@ -3742,8 +3797,16 @@ def p2p_create_intent():
         full_name=full_name,
         lang=lang,
         usd_uzs_rate=quote["usd_uzs_rate"],
+        upgrade_action=quote["action"],
+        from_plan=quote["from_plan"],
+        from_cycle=quote["from_cycle"],
+        full_amount_usd=quote["full_amount_usd"],
+        credit_usd=quote["credit_usd"],
+        credit_uzs=quote["credit_uzs"],
+        reset_period=quote["reset_period"],
     )
-    _track_backend_feature("p2p_checkout_started", section="pricing", props={"plan": plan, "billing_cycle": billing_cycle})
+    ev_name = "p2p_upgrade_started" if quote["action"] in ("upgrade_tier", "upgrade_cycle") else "p2p_checkout_started"
+    _track_backend_feature(ev_name, section="pricing", props={"plan": plan, "billing_cycle": billing_cycle, "action": quote["action"], "from_plan": quote["from_plan"]})
 
     res = jsonify(sanitize_for_json({
         "success": True,
