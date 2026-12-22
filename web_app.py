@@ -7,6 +7,7 @@ and serving downloadable Power BI starter packs.
 
 import os
 import io
+import html
 import uuid
 import json
 import zipfile
@@ -2696,6 +2697,17 @@ def telegram_webhook():
     fname = chat.get("first_name") or chat.get("title") or ""
     text = (msg.get("text") or msg.get("caption") or "").strip()
 
+    # 0.2 Strictly drop unsupported rich-media before touching downloader or AI models
+    blocked_media_keys = ("voice", "audio", "video", "video_note", "animation", "sticker", "contact", "location", "venue", "poll", "dice")
+    if any(msg.get(k) is not None for k in blocked_media_keys):
+        return jsonify({"ok": True, "ignored": "unsupported_media"})
+    raw_doc = msg.get("document")
+    if isinstance(raw_doc, dict):
+        doc_mime = str(raw_doc.get("mime_type") or "").lower()
+        doc_ext_chk = os.path.splitext(str(raw_doc.get("file_name") or ""))[1].lower()
+        if doc_mime.startswith(("video/", "audio/")) or doc_ext_chk in (".mp4", ".mov", ".avi", ".mkv", ".webm", ".gif", ".mp3", ".ogg", ".opus", ".wav", ".m4a", ".tgs"):
+            return jsonify({"ok": True, "ignored": "unsupported_media"})
+
     # 0.5 Admin-forwarded @HUMOcardbot incoming credit message -> instant reconciliation
     p2p_cfg = get_p2p_config()
     if p2p_cfg["admin_telegram_chat_id"] and str(chat_id) == p2p_cfg["admin_telegram_chat_id"]:
@@ -2881,9 +2893,9 @@ def telegram_webhook():
                     _trigger_p2p_paid_notifications(upd_it, outcome["payment"], outcome.get("subscription"), notify_telegram=False)
                     send_telegram_message(
                         f"✅ <b>Check Verified &amp; Plan Activated!</b>\n"
-                        f"• App: <b>{ocr_app}</b> · <b>{int(round(ocr_amt)):,} UZS</b> ({ocr_conf:.0%})\n"
-                        f"• Plan: <b>{upd_it['plan'].upper()}</b> → <code>{upd_it['email']}</code>\n"
-                        f"• Brevo receipt email sent.",
+                        f"• App: <b>{html.escape(ocr_app)}</b> · <b>{int(round(ocr_amt)):,} UZS</b>\n"
+                        f"• Plan: <b>{html.escape(upd_it['plan'].upper())}</b> → <code>{html.escape(upd_it['email'])}</code>\n"
+                        f"• Receipt email sent.",
                         str(chat_id),
                         token,
                     )
@@ -2891,32 +2903,26 @@ def telegram_webhook():
                 elif outcome.get("status") in ("receipt_verified_awaiting_bank", "manual_review"):
                     _notify_admin_telegram_p2p(upd_it, ocr_result=ocr_res, evaluation=eval_res)
                     send_telegram_message(
-                        f"🧾 <b>Check Verified ({ocr_app} · {int(round(ocr_amt)):,} UZS)</b>\n"
-                        f"Linked to intent <code>{upd_it['intent_id']}</code>. Waiting for Humo deposit / admin approval.",
+                        f"🧾 <b>Check Verified ({html.escape(ocr_app)} · {int(round(ocr_amt)):,} UZS)</b>\n"
+                        f"Linked to intent <code>{html.escape(upd_it['intent_id'])}</code>. Waiting for Humo deposit confirmation.",
                         str(chat_id),
                         token,
                     )
                     return {"ok": True, "handled": "tg_receipt_linked", "intent_id": upd_it["intent_id"]}
 
-            card_line = f"*{ocr_card}" if ocr_card else "masked/not shown"
-            tamper_line = f"⚠️ Flagged ({ext.get('tampering_notes') or 'suspect'})" if tampered else "Clean"
-            humo_line = (
-                f"✅ Matched incoming deposit <code>{humo_match['tx_id']}</code> ({int(round(humo_match['amount_uzs'])):,} UZS · {humo_match.get('source_app') or 'HUMO'})"
-                if humo_match
-                else "⏳ No matching unmatched deposit in @HUMOcardbot ledger yet"
-            )
-            send_telegram_message(
-                f"🧾 <b>Gemini OCR Check Result</b> (<code>{model_used}</code>)\n"
-                f"• Receipt detected: <b>Yes</b> ({ocr_status})\n"
-                f"• App: <b>{ocr_app}</b>\n"
-                f"• Amount: <b>{int(round(ocr_amt)):,} UZS</b> {ext.get('currency') or ''}\n"
-                f"• To card: <b>{card_line}</b> (expected *{cfg['card_last4']})\n"
-                f"• Tx ID: <code>{ocr_tx_id or '—'}</code>\n"
-                f"• Confidence: <b>{ocr_conf:.0%}</b> · Integrity: <b>{tamper_line}</b>\n"
-                f"• Ledger match: {humo_line}",
-                str(chat_id),
-                token,
-            )
+            card_line = f"*{html.escape(ocr_card)}" if ocr_card else "masked"
+            status_label = html.escape(ocr_status.capitalize())
+            currency_txt = html.escape(str(ext.get("currency") or "UZS"))
+            lines = [
+                "🧾 <b>Payment Check Verified</b>",
+                f"• Status: <b>{status_label}</b>",
+                f"• App: <b>{html.escape(ocr_app)}</b>",
+                f"• Amount: <b>{int(round(ocr_amt)):,} {currency_txt}</b>",
+                f"• Card: <b>{card_line}</b>",
+            ]
+            if humo_match:
+                lines.append(f"• Deposit: <b>✅ Received on *{html.escape(cfg['card_last4'])}</b>")
+            send_telegram_message("\n".join(lines), str(chat_id), token)
             return {
                 "ok": True,
                 "handled": "tg_receipt_checked",
@@ -2924,7 +2930,11 @@ def telegram_webhook():
                 "humo_matched_tx": humo_match["tx_id"] if humo_match else "",
             }
         except Exception as exc:
-            send_telegram_message(f"⚠️ Could not inspect document: {exc}", str(chat_id), token)
+            app.logger.exception("Telegram receipt/PDF worker error")
+            try:
+                send_telegram_message(f"⚠️ Could not inspect document: {html.escape(str(exc)[:180])}", str(chat_id), token)
+            except Exception:
+                pass
             return {"ok": True, "handled": "tg_receipt_error"}
 
     if receipt_file_id:
@@ -2974,7 +2984,7 @@ def telegram_webhook():
             "• Tap <b>Open AutoBI Mini App</b> below to inspect Data Readiness, normalize data, build Geo Maps &amp; explore interactive slicers inside Telegram.\n"
             "• Or drop any <code>.xlsx</code> / <code>.csv</code> spreadsheet directly in this chat for instant KPIs, CFO anomaly checks &amp; Power BI export."
         )
-        markup = {"inline_keyboard": [[{"text": "🚀 Open AutoBI Mini App", "web_app": {"url": webapp_base}}]]} if ctype == "private" else None
+        markup = {"inline_keyboard": [[{"text": "🚀 App", "web_app": {"url": webapp_base}}]]} if ctype == "private" else None
         send_telegram_message(greeting, str(chat_id), token, reply_markup=markup)
         return jsonify({"ok": True, "handled": "start"})
 

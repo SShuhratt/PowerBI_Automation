@@ -265,7 +265,7 @@ def poll_and_sync_updates(bot_token: Optional[str] = None, db_path: Optional[str
                 )
                 markup = {
                     "inline_keyboard": [[
-                        {"text": "🚀 Open AutoBI Mini App", "web_app": {"url": webapp_url}}
+                        {"text": "🚀 App", "web_app": {"url": webapp_url}}
                     ]]
                 }
                 send_telegram_message(greeting, str(cid), token, reply_markup=markup if ctype == "private" else None)
@@ -807,7 +807,7 @@ def dispatch_executive_report(
                 if is_private_uid:
                     msg_markup = {
                         "inline_keyboard": [[
-                            {"text": "🛠 Open Data Prep & BI Mini App", "web_app": {"url": f"{base_tg}?session={urllib.parse.quote(str(sid))}"}}
+                            {"text": "📊 Open App", "web_app": {"url": f"{base_tg}?session={urllib.parse.quote(str(sid))}"}}
                         ]]
                     }
 

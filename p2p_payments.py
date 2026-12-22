@@ -206,7 +206,7 @@ def get_p2p_config() -> Dict[str, Any]:
         webhook_secret = hashlib.sha256(f"autobi_p2p_webhook_{fallback_seed}".encode("utf-8")).hexdigest()
 
     gemini_api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    gemini_ocr_model = os.environ.get("GEMINI_OCR_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
+    gemini_ocr_model = os.environ.get("GEMINI_OCR_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
     admin_tg_chat_id = os.environ.get("ADMIN_TELEGRAM_CHAT_ID", "").strip()
 
     formatted_card = " ".join(digits[i : i + 4] for i in range(0, len(digits), 4)) if len(digits) == 16 else raw_card
@@ -427,6 +427,14 @@ def verify_p2p_webhook_signature(raw_body: bytes, signature: str, secret: str) -
     return hmac.compare_digest(expected.lower(), sig.lower())
 
 
+def _gemini_model_candidates(cfg: Dict[str, Any]) -> List[str]:
+    out: List[str] = []
+    for m in (cfg.get("gemini_ocr_model"), "gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-3.1-flash-lite"):
+        if m and m not in out:
+            out.append(m)
+    return out
+
+
 def verify_receipt_with_gemini(
     file_bytes: bytes,
     mime_type: str,
@@ -475,13 +483,9 @@ def verify_receipt_with_gemini(
     media_type = "document" if mime_type == "application/pdf" else "image"
     b64_data = base64.b64encode(file_bytes).decode("ascii")
 
-    candidates = []
-    for m in (cfg["gemini_ocr_model"], "gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
-        if m and m not in candidates:
-            candidates.append(m)
-
+    candidates = _gemini_model_candidates(cfg)
     last_exc: Optional[Exception] = None
-    client = genai.Client(api_key=cfg["gemini_api_key"])
+    client = genai.Client(api_key=cfg["gemini_api_key"], http_options={"timeout": 15_000})
     for model_name in candidates:
         try:
             interaction = client.interactions.create(
@@ -545,13 +549,9 @@ def extract_table_csv_from_pdf_with_gemini(
     media_type = "document" if mime_type == "application/pdf" else "image"
     b64_data = base64.b64encode(file_bytes).decode("ascii")
 
-    candidates = []
-    for m in (cfg["gemini_ocr_model"], "gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
-        if m and m not in candidates:
-            candidates.append(m)
-
+    candidates = _gemini_model_candidates(cfg)
     last_exc: Optional[Exception] = None
-    client = genai.Client(api_key=cfg["gemini_api_key"])
+    client = genai.Client(api_key=cfg["gemini_api_key"], http_options={"timeout": 20_000})
     for model_name in candidates:
         try:
             interaction = client.interactions.create(

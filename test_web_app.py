@@ -2110,6 +2110,27 @@ def test_p2p_humo_payments_and_gemini_ocr():
     assert abs(tg_photo_json["ocr_amount_uzs"] - 5000.0) < 0.01
     assert tg_photo_json["humo_matched_tx"].startswith("humo_")
     assert tg_retry_res.status_code == 200 and tg_retry_res.get_json().get("duplicate_update") is True
+    sent_tg_text = mock_tg_send.call_args[0][0]
+    assert "gemini-" not in sent_tg_text.lower()
+    assert "Tx ID" not in sent_tg_text
+    assert "Confidence:" not in sent_tg_text
+    assert "No matching unmatched" not in sent_tg_text
+
+    # Voice, video, GIF (animation), and sticker messages must be dropped before touching AI models
+    with patch("web_app.verify_receipt_with_gemini") as mock_never_ai, \
+         patch("telegram_client.download_telegram_file") as mock_never_dl:
+        for media_key, media_val in [
+            ("voice", {"file_id": "v1"}),
+            ("video", {"file_id": "vid1"}),
+            ("animation", {"file_id": "gif1"}),
+            ("sticker", {"file_id": "stk1"}),
+        ]:
+            drop_res = client.post("/api/telegram/webhook", json={
+                "update_id": int(uuid.uuid4().int % 900000000) + 100000,
+                "message": {"chat": {"id": 5995416710, "type": "private"}, media_key: media_val},
+            })
+            assert drop_res.status_code == 200 and drop_res.get_json().get("ignored") == "unsupported_media"
+        assert mock_never_ai.call_count == 0 and mock_never_dl.call_count == 0
 
     # 9. Check PDF vs Raw Business Data PDF routing in BOTH @auto_bibot and Studio /api/upload
     fake_pdf = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF"
