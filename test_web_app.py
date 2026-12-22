@@ -1937,7 +1937,7 @@ def test_p2p_humo_payments_and_gemini_ocr():
     cfg = get_p2p_config()
     amt1_fmt = f"{it1['exact_amount_uzs']:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
     wh_payload = json.dumps({
-        "text": f"🎉 To'ldirish\n➕ {amt1_fmt} UZS\n📍 CLICK P2P\n💳 HUMOCARD *{cfg['card_last4']}\n🕓 14:15 22.12.2026",
+        "text": f"🎉 To'ldirish\n➕ {amt1_fmt} UZS\n📍 CLICK P2P {uuid.uuid4().hex[:6]}\n💳 HUMOCARD *{cfg['card_last4']}\n🕓 14:15 22.12.2026",
         "source": "userbot",
     }).encode("utf-8")
     sig = hmac.new(cfg["webhook_secret"].encode("utf-8"), wh_payload, hashlib.sha256).hexdigest()
@@ -2025,7 +2025,7 @@ def test_p2p_humo_payments_and_gemini_ocr():
     # When @HUMOcardbot reports the rounded base amount for receipt-verified it2 -> auto-activates!
     amt2_fmt = f"{it2['base_amount_uzs']:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
     wh2_payload = json.dumps({
-        "text": f"🎉 To'ldirish\n➕ {amt2_fmt} UZS\n📍 HAMKORBANK PAYME AJ\n💳 HUMOCARD *{cfg['card_last4']}\n🕓 14:19 22.12.2026",
+        "text": f"🎉 To'ldirish\n➕ {amt2_fmt} UZS\n📍 HAMKORBANK PAYME AJ {uuid.uuid4().hex[:6]}\n💳 HUMOCARD *{cfg['card_last4']}\n🕓 14:19 22.12.2026",
     }).encode("utf-8")
     sig2 = hmac.new(cfg["webhook_secret"].encode("utf-8"), wh2_payload, hashlib.sha256).hexdigest()
     wh2 = client.post("/api/payments/p2p/humo-webhook", data=wh2_payload, content_type="application/json", headers={"X-P2P-Signature": f"sha256={sig2}"})

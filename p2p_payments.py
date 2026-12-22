@@ -425,39 +425,49 @@ def verify_receipt_with_gemini(
     media_type = "document" if mime_type == "application/pdf" else "image"
     b64_data = base64.b64encode(file_bytes).decode("ascii")
 
-    try:
-        client = genai.Client(api_key=cfg["gemini_api_key"])
-        interaction = client.interactions.create(
-            model=cfg["gemini_ocr_model"],
-            input=[
-                {"type": "text", "text": prompt},
-                {"type": media_type, "data": b64_data, "mime_type": mime_type},
-            ],
-            response_format={
-                "type": "text",
-                "mime_type": "application/json",
-                "schema": RECEIPT_OCR_SCHEMA,
-            },
-            store=False,
-        )
-        raw_out = (interaction.output_text or "").strip()
-        if raw_out.startswith("```"):
-            raw_out = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_out, flags=re.IGNORECASE | re.DOTALL).strip()
-        extracted = json.loads(raw_out)
-        if not isinstance(extracted, dict):
-            raise ValueError("Structured output was not a JSON object.")
-        return {
-            "available": True,
-            "ocr_status": "ok",
-            "model": cfg["gemini_ocr_model"],
-            "extracted": extracted,
-        }
-    except Exception as exc:
-        return {
-            "available": False,
-            "ocr_status": "manual_review_ocr_error",
-            "reason": f"OCR analysis could not complete ({type(exc).__name__}); queued for admin review.",
-        }
+    candidates = []
+    for m in (cfg["gemini_ocr_model"], "gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
+        if m and m not in candidates:
+            candidates.append(m)
+
+    last_exc: Optional[Exception] = None
+    client = genai.Client(api_key=cfg["gemini_api_key"])
+    for model_name in candidates:
+        try:
+            interaction = client.interactions.create(
+                model=model_name,
+                input=[
+                    {"type": "text", "text": prompt},
+                    {"type": media_type, "data": b64_data, "mime_type": mime_type},
+                ],
+                response_format={
+                    "type": "text",
+                    "mime_type": "application/json",
+                    "schema": RECEIPT_OCR_SCHEMA,
+                },
+                store=False,
+            )
+            raw_out = (interaction.output_text or "").strip()
+            if raw_out.startswith("```"):
+                raw_out = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_out, flags=re.IGNORECASE | re.DOTALL).strip()
+            extracted = json.loads(raw_out)
+            if not isinstance(extracted, dict):
+                raise ValueError("Structured output was not a JSON object.")
+            return {
+                "available": True,
+                "ocr_status": "ok",
+                "model": model_name,
+                "extracted": extracted,
+            }
+        except Exception as exc:
+            last_exc = exc
+            continue
+
+    return {
+        "available": False,
+        "ocr_status": "manual_review_ocr_error",
+        "reason": f"OCR analysis could not complete ({type(last_exc).__name__ if last_exc else 'Error'}); queued for admin review.",
+    }
 
 
 def evaluate_receipt_against_intent(
