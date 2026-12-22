@@ -14,7 +14,7 @@ import time
 import hmac
 import hashlib
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Any, Dict, Optional
 import functools
 import pandas as pd
 from flask import Flask, request, jsonify, render_template, send_file, send_from_directory, make_response, redirect, url_for
@@ -38,6 +38,14 @@ from email_service import (
     send_payment_thanks_email,
     send_renewal_reminder_email,
     process_renewal_reminders,
+)
+from p2p_payments import (
+    get_p2p_config,
+    compute_plan_uzs_quote,
+    parse_humobot_message,
+    verify_receipt_with_gemini,
+    evaluate_receipt_against_intent,
+    verify_p2p_webhook_signature,
 )
 from dashboard_preview import generate_html_dashboard
 from pbip_generator import generate_pbip_artifacts
@@ -2585,6 +2593,52 @@ def telegram_webhook():
         return jsonify({"ok": False, "error": "Invalid webhook secret token."}), 403
 
     update = request.get_json(silent=True) or {}
+    token = get_default_telegram_config()[0]
+
+    # 0. Handle inline button callbacks (Admin P2P Approve / Reject)
+    cb = update.get("callback_query")
+    if isinstance(cb, dict):
+        cb_id = cb.get("id")
+        cb_data = str(cb.get("data") or "").strip()
+        cb_msg = cb.get("message") or {}
+        cb_chat_id = str((cb_msg.get("chat") or {}).get("id") or "")
+        cfg = get_p2p_config()
+        if cb_data.startswith(("p2p_approve:", "p2p_reject:")):
+            if not cfg["admin_telegram_chat_id"] or cb_chat_id != cfg["admin_telegram_chat_id"]:
+                _answer_tg_callback(token, cb_id, "Unauthorized admin chat.")
+                return jsonify({"ok": True, "handled": "p2p_callback_unauthorized"})
+            action, intent_id = cb_data.split(":", 1)
+            if action == "p2p_approve":
+                upd, payment, sub = growth_store.finalize_p2p_intent_paid(
+                    intent_id.strip(),
+                    approved_by=f"tg_admin:{cb_chat_id}",
+                    note="Approved via @auto_bibot",
+                )
+                if upd and payment:
+                    _trigger_p2p_paid_notifications(upd, payment, sub, notify_telegram=False)
+                    _answer_tg_callback(token, cb_id, "Payment approved & plan activated!")
+                    if token:
+                        send_telegram_message(
+                            f"✅ <b>Approved:</b> <code>{intent_id}</code> ({upd['plan'].upper()} · {upd['email']})\n"
+                            f"Thank-you receipt email queued via Brevo.",
+                            cb_chat_id,
+                            token,
+                        )
+                    return jsonify({"ok": True, "handled": "p2p_approved", "intent_id": intent_id})
+                _answer_tg_callback(token, cb_id, "Already paid or not found.")
+                return jsonify({"ok": True, "handled": "p2p_approve_noop"})
+            else:
+                upd = growth_store.reject_p2p_intent(
+                    intent_id.strip(),
+                    reason="Rejected via @auto_bibot",
+                    rejected_by=f"tg_admin:{cb_chat_id}",
+                )
+                _answer_tg_callback(token, cb_id, "Payment intent rejected." if upd else "Intent not found.")
+                if upd and token:
+                    send_telegram_message(f"❌ <b>Rejected:</b> <code>{intent_id}</code> ({upd['email']})", cb_chat_id, token)
+                return jsonify({"ok": True, "handled": "p2p_rejected", "intent_id": intent_id})
+        return jsonify({"ok": True, "ignored": True})
+
     msg = update.get("message") or update.get("channel_post")
     if not isinstance(msg, dict):
         return jsonify({"ok": True, "ignored": True})
@@ -2599,7 +2653,39 @@ def telegram_webhook():
     fname = chat.get("first_name") or chat.get("title") or ""
     text = (msg.get("text") or msg.get("caption") or "").strip()
 
-    token = get_default_telegram_config()[0]
+    # 0.5 Admin-forwarded @HUMOcardbot incoming credit message -> instant reconciliation
+    p2p_cfg = get_p2p_config()
+    if p2p_cfg["admin_telegram_chat_id"] and str(chat_id) == p2p_cfg["admin_telegram_chat_id"]:
+        humo_parsed = parse_humobot_message(text)
+        if humo_parsed:
+            res = growth_store.ingest_humo_credit(humo_parsed, source="telegram_forward")
+            if res.get("duplicate"):
+                if token:
+                    send_telegram_message("ℹ️ Duplicate @HUMOcardbot message ignored (already in ledger).", str(chat_id), token)
+                return jsonify({"ok": True, "handled": "humo_duplicate"})
+            if res.get("matched") and res.get("intent") and res.get("payment"):
+                _trigger_p2p_paid_notifications(res["intent"], res["payment"], res.get("subscription"), notify_telegram=False)
+                it = res["intent"]
+                if token:
+                    send_telegram_message(
+                        f"✅ <b>Matched &amp; Activated!</b>\n"
+                        f"• Amount: <b>{int(round(humo_parsed['amount_uzs'])):,} UZS</b>\n"
+                        f"• User: <code>{it['email']}</code>\n"
+                        f"• Plan: <b>{it['plan'].upper()}</b> ({it['period_months']}m)\n"
+                        f"• Receipt email sent via Brevo.",
+                        str(chat_id),
+                        token,
+                    )
+                return jsonify({"ok": True, "handled": "humo_matched", "intent_id": it["intent_id"]})
+            if token:
+                send_telegram_message(
+                    f"📥 Logged unmatched deposit: <b>{int(round(humo_parsed['amount_uzs'])):,} UZS</b> "
+                    f"(card *{humo_parsed.get('card_last4') or '????'}). Open /admin to assign manually.",
+                    str(chat_id),
+                    token,
+                )
+            return jsonify({"ok": True, "handled": "humo_unmatched"})
+
     param = None
     if text.startswith("/start"):
         parts = text.split(maxsplit=1)
@@ -3182,6 +3268,462 @@ def admin_send_test_email():
 def admin_run_reminders_now():
     summary = process_renewal_reminders()
     return jsonify(sanitize_for_json({"success": True, "result": summary}))
+
+
+# ==============================================================================
+# TEMPORARY PERSONAL HUMO CARD P2P CHECKOUT, GEMINI OCR & @HUMOcardbot WEBHOOK
+# ==============================================================================
+
+_RECEIPT_ALLOWED_MIMES = {"image/png", "image/jpeg", "image/webp", "application/pdf"}
+_RECEIPT_MAX_BYTES = 10 * 1024 * 1024  # 10 MB
+
+
+def _detect_receipt_mime(file_bytes: bytes, declared_mime: str = "", filename: str = "") -> Optional[str]:
+    """Validate receipt image/PDF strictly via magic bytes."""
+    if not file_bytes or len(file_bytes) < 12:
+        return None
+    if file_bytes.startswith(b"%PDF"):
+        return "application/pdf"
+    if file_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if file_bytes.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if file_bytes[:4] == b"RIFF" and file_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _answer_tg_callback(bot_token: str, callback_id: Optional[str], text: str):
+    if not bot_token or not callback_id:
+        return
+    try:
+        import urllib.request
+        url = f"https://api.telegram.org/bot{bot_token}/answerCallbackQuery"
+        data = json.dumps({"callback_query_id": callback_id, "text": text[:190], "show_alert": False}).encode("utf-8")
+        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=5):
+            pass
+    except Exception:
+        pass
+
+
+def _notify_admin_telegram_p2p(intent: Dict[str, Any], ocr_result: Optional[Dict[str, Any]] = None, evaluation: Optional[Dict[str, Any]] = None):
+    """Send 1-click Approve/Reject card to admin Telegram chat (best-effort)."""
+    try:
+        from telegram_client import get_default_telegram_config, send_telegram_message
+        cfg = get_p2p_config()
+        token = get_default_telegram_config()[0]
+        admin_chat = cfg["admin_telegram_chat_id"]
+        if not token or not admin_chat:
+            return
+        ext = (ocr_result or {}).get("extracted") or {}
+        ocr_line = "⏳ Manual review (OCR unavailable)"
+        if ext:
+            app_name = str(ext.get("payment_app") or "Unknown app")
+            ocr_amt = ext.get("amount_uzs")
+            ocr_card = ext.get("recipient_card_last4") or "—"
+            conf = float(ext.get("confidence") or 0.0)
+            verdict = "✅ OCR OK" if (evaluation or {}).get("passed") else "⚠️ Check"
+            amt_txt = f"{int(round(float(ocr_amt))):,} UZS" if ocr_amt else "unreadable"
+            ocr_line = f"{verdict} · {app_name} · {amt_txt} · *{ocr_card} ({conf:.0%})"
+        msg_html = (
+            f"💳 <b>New Humo P2P Payment Check</b>\n"
+            f"• Intent: <code>{intent['intent_id']}</code>\n"
+            f"• User: <code>{intent['email']}</code>\n"
+            f"• Plan: <b>{intent['plan'].upper()}</b> ({intent['billing_cycle']}, {intent['period_months']}m)\n"
+            f"• Expected: <b>{int(intent['exact_amount_uzs']):,} UZS</b> (base {int(intent['base_amount_uzs']):,} UZS)\n"
+            f"• Status: <code>{intent['status']}</code>\n"
+            f"• OCR: {ocr_line}"
+        )
+        markup = {
+            "inline_keyboard": [[
+                {"text": "✅ Approve & Activate", "callback_data": f"p2p_approve:{intent['intent_id']}"},
+                {"text": "❌ Reject", "callback_data": f"p2p_reject:{intent['intent_id']}"},
+            ]]
+        }
+        send_telegram_message(msg_html, admin_chat, token, reply_markup=markup)
+    except Exception:
+        pass
+
+
+def _trigger_p2p_paid_notifications(
+    intent: Dict[str, Any],
+    payment: Optional[Dict[str, Any]],
+    sub: Optional[Dict[str, Any]],
+    notify_telegram: bool = True,
+):
+    """Fire Brevo thank-you receipt email and optional Telegram admin confirmation."""
+    if payment:
+        try:
+            send_email_async(
+                send_payment_thanks_email,
+                intent["email"],
+                plan=payment["plan"],
+                amount_usd=payment["amount_usd"],
+                currency="UZS",
+                amount_uzs=payment["amount_uzs"],
+                period_end_ts=(sub or {}).get("current_period_end"),
+                payment_id=payment["payment_id"],
+                full_name=intent.get("full_name", ""),
+                lang=intent.get("lang", "en"),
+            )
+        except Exception:
+            pass
+    if notify_telegram and payment:
+        try:
+            from telegram_client import get_default_telegram_config, send_telegram_message
+            cfg = get_p2p_config()
+            token = get_default_telegram_config()[0]
+            if token and cfg["admin_telegram_chat_id"]:
+                send_telegram_message(
+                    f"🎉 <b>P2P Payment Auto-Activated!</b>\n"
+                    f"• User: <code>{intent['email']}</code>\n"
+                    f"• Plan: <b>{payment['plan'].upper()}</b> ({payment['period_months']}m)\n"
+                    f"• Paid: <b>{int(round(float(payment['amount_uzs']))):,} UZS</b>\n"
+                    f"• By: <code>{intent.get('approved_by') or 'auto'}</code>\n"
+                    f"• Receipt email sent via Brevo.",
+                    cfg["admin_telegram_chat_id"],
+                    token,
+                )
+        except Exception:
+            pass
+
+
+def _public_intent_view(intent: Dict[str, Any]) -> Dict[str, Any]:
+    ext = intent.get("ocr_extracted") or {}
+    return {
+        "intent_id": intent["intent_id"],
+        "email": intent["email"],
+        "plan": intent["plan"],
+        "billing_cycle": intent["billing_cycle"],
+        "period_months": intent["period_months"],
+        "amount_usd": intent["amount_usd"],
+        "usd_uzs_rate": intent["usd_uzs_rate"],
+        "base_amount_uzs": intent["base_amount_uzs"],
+        "offset_uzs": intent["offset_uzs"],
+        "exact_amount_uzs": intent["exact_amount_uzs"],
+        "card_last4": intent["card_last4"],
+        "status": intent["status"],
+        "payment_id": intent["payment_id"],
+        "expires_at": intent["expires_at"],
+        "created_at": intent["created_at"],
+        "ocr_status": intent.get("ocr_status") or "",
+        "ocr_summary": {
+            "payment_app": ext.get("payment_app") or "",
+            "amount_uzs": ext.get("amount_uzs"),
+            "recipient_card_last4": ext.get("recipient_card_last4") or "",
+            "status": ext.get("status") or "",
+            "confidence": ext.get("confidence"),
+            "transaction_id": ext.get("transaction_id") or "",
+            "tampering_detected": bool(ext.get("tampering_detected")),
+        } if ext else None,
+        "last_ocr_rejection": intent.get("last_ocr_rejection") or [],
+    }
+
+
+@app.route("/api/payments/p2p/quote", methods=["GET"])
+def p2p_quote():
+    """Return live CBU.uz UZS quotes (rounded to nearest 1,000 UZS) for Pro and Business."""
+    cfg = get_p2p_config()
+    quotes = {
+        "pro": {
+            "monthly": compute_plan_uzs_quote("pro", "monthly"),
+            "annual": compute_plan_uzs_quote("pro", "annual"),
+        },
+        "business": {
+            "monthly": compute_plan_uzs_quote("business", "monthly"),
+            "annual": compute_plan_uzs_quote("business", "annual"),
+        },
+    }
+    return jsonify(sanitize_for_json({
+        "success": True,
+        "quotes": quotes,
+        "card_configured": cfg["card_configured"],
+        "card_last4": cfg["card_last4"],
+        "card_masked": cfg["card_masked"],
+        "card_holder": cfg["card_holder"],
+        "use_unique_offset": cfg["use_unique_offset"],
+        "ocr_configured": cfg["ocr_configured"],
+        "ttl_minutes": cfg["intent_ttl_minutes"],
+    }))
+
+
+@app.route("/api/payments/p2p/intent", methods=["POST"])
+def p2p_create_intent():
+    """Create a pending Humo P2P payment intent with unique 100-999 UZS offset."""
+    data = request.get_json(silent=True) or {}
+    plan = str(data.get("plan") or "pro").strip().lower()
+    billing_cycle = str(data.get("billing_cycle") or "monthly").strip().lower()
+    lang = normalize_lang(data.get("lang") or resolve_lang(request)) or "en"
+    full_name = (data.get("full_name") or "").strip()
+
+    try:
+        quote = compute_plan_uzs_quote(plan, billing_cycle)
+    except ValueError as ve:
+        return jsonify({"success": False, "error": str(ve)}), 400
+
+    user = get_current_user()
+    is_new_user = False
+    if not user:
+        email = normalize_email(data.get("email") or "")
+        password = (data.get("password") or "").strip()
+        if not email or not _EMAIL_RE.match(email):
+            return jsonify({"success": False, "error": "Please enter a valid email address."}), 400
+        if len(password) < 8:
+            return jsonify({"success": False, "error": "Please enter a password (at least 8 characters)."}), 400
+        if users_vault.user_exists(email):
+            auth_state, profile = users_vault.authenticate_user(email, password)
+            if auth_state != "ok":
+                return jsonify({"success": False, "error": "Account exists — please enter your correct password."}), 401
+            full_name = full_name or (profile or {}).get("full_name", "")
+        else:
+            created, _ = users_vault.create_user(email, password, full_name=full_name)
+            if not created:
+                return jsonify({"success": False, "error": "Could not create account. Please sign in."}), 409
+            is_new_user = True
+        user = email
+    else:
+        prof = users_vault.get_user_profile(user) or {}
+        full_name = full_name or prof.get("full_name", "")
+
+    if is_new_user:
+        send_email_async(send_welcome_email, user, full_name=full_name, lang=lang)
+
+    cfg = get_p2p_config()
+    intent = growth_store.create_p2p_intent(
+        email=user,
+        plan=quote["plan"],
+        billing_cycle=quote["billing_cycle"],
+        period_months=quote["period_months"],
+        amount_usd=quote["amount_usd"],
+        base_amount_uzs=quote["base_amount_uzs"],
+        use_unique_offset=cfg["use_unique_offset"],
+        ttl_minutes=cfg["intent_ttl_minutes"],
+        card_last4=cfg["card_last4"],
+        full_name=full_name,
+        lang=lang,
+        usd_uzs_rate=quote["usd_uzs_rate"],
+    )
+    _track_backend_feature("p2p_checkout_started", section="pricing", props={"plan": plan, "billing_cycle": billing_cycle})
+
+    res = jsonify(sanitize_for_json({
+        "success": True,
+        "user": user,
+        "intent": _public_intent_view(intent),
+        "card_configured": cfg["card_configured"],
+        "card_number": cfg["card_number"] if cfg["card_configured"] else "",
+        "card_masked": cfg["card_masked"],
+        "card_holder": cfg["card_holder"],
+        "card_last4": cfg["card_last4"],
+        "ocr_configured": cfg["ocr_configured"],
+    }))
+    return _attach_auth_cookie(res, user)
+
+
+@app.route("/api/payments/p2p/intent/<intent_id>", methods=["GET"])
+def p2p_get_intent(intent_id: str):
+    """Owner- or admin-checked status polling endpoint for active P2P checkout."""
+    user = get_current_user()
+    if not user:
+        return jsonify({"success": False, "error": "Authentication required."}), 401
+    intent = growth_store.get_p2p_intent(intent_id)
+    if not intent:
+        return jsonify({"success": False, "error": "Payment intent not found."}), 404
+    if normalize_email(intent["email"]) != normalize_email(user) and not is_admin_user(user):
+        return jsonify({"success": False, "error": "Forbidden."}), 403
+    sub = growth_store.get_subscription(intent["email"]) if intent["status"] == "paid" else None
+    return jsonify(sanitize_for_json({
+        "success": True,
+        "intent": _public_intent_view(intent),
+        "subscription": sub,
+    }))
+
+
+@app.route("/api/payments/p2p/intent/<intent_id>/receipt", methods=["POST"])
+def p2p_upload_receipt(intent_id: str):
+    """Upload payment check image/PDF, verify with Gemini OCR, anti-replay, and auto-reconcile."""
+    user = get_current_user()
+    if not user:
+        return jsonify({"success": False, "error": "Authentication required."}), 401
+    intent = growth_store.get_p2p_intent(intent_id)
+    if not intent:
+        return jsonify({"success": False, "error": "Payment intent not found."}), 404
+    if normalize_email(intent["email"]) != normalize_email(user) and not is_admin_user(user):
+        return jsonify({"success": False, "error": "Forbidden."}), 403
+    if intent["status"] == "paid":
+        return jsonify({"success": True, "status": "paid", "auto_activated": False, "intent": _public_intent_view(intent)})
+    if intent["status"] == "expired":
+        return jsonify({"success": False, "error": "This payment intent has expired. Please start a new checkout."}), 409
+
+    if "file" not in request.files:
+        return jsonify({"success": False, "error": "Please attach your payment receipt image or PDF."}), 400
+    f = request.files["file"]
+    raw_bytes = f.read(_RECEIPT_MAX_BYTES + 1)
+    if len(raw_bytes) > _RECEIPT_MAX_BYTES:
+        return jsonify({"success": False, "error": "Receipt file must be 10 MB or smaller."}), 413
+    mime_type = _detect_receipt_mime(raw_bytes, f.mimetype or "", f.filename or "")
+    if not mime_type or mime_type not in _RECEIPT_ALLOWED_MIMES:
+        return jsonify({"success": False, "error": "Unsupported receipt format. Upload PNG, JPG, WEBP, or PDF."}), 400
+
+    receipt_sha = hashlib.sha256(raw_bytes).hexdigest()
+    dup_id = growth_store.is_duplicate_receipt(receipt_sha, exclude_intent_id=intent_id)
+    if dup_id:
+        return jsonify({"success": False, "error": "This receipt has already been submitted for another payment."}), 409
+
+    cfg = get_p2p_config()
+    ocr_result = verify_receipt_with_gemini(
+        raw_bytes,
+        mime_type=mime_type,
+        expected_exact_uzs=intent["exact_amount_uzs"],
+        expected_base_uzs=intent["base_amount_uzs"],
+        expected_card_last4=cfg["card_last4"],
+    )
+    evaluation = evaluate_receipt_against_intent(ocr_result, intent, expected_card_last4=cfg["card_last4"])
+
+    ext_tx_id = str(((ocr_result.get("extracted") or {}).get("transaction_id")) or "").strip()
+    if ext_tx_id:
+        dup_tx = growth_store.is_duplicate_receipt("", receipt_tx_id=ext_tx_id, exclude_intent_id=intent_id)
+        if dup_tx:
+            return jsonify({"success": False, "error": "A receipt with this transaction ID was already used."}), 409
+
+    outcome = growth_store.attach_receipt_ocr_to_intent(
+        intent_id=intent_id,
+        receipt_sha256=receipt_sha,
+        ocr_result=ocr_result,
+        evaluation=evaluation,
+        card_last4=cfg["card_last4"],
+    )
+    upd_intent = outcome.get("intent") or intent
+    _track_backend_feature("p2p_receipt_uploaded", section="pricing", props={"outcome": outcome.get("status")})
+
+    if outcome.get("auto_activated") and outcome.get("payment"):
+        _trigger_p2p_paid_notifications(upd_intent, outcome["payment"], outcome.get("subscription"))
+    elif outcome.get("status") in ("receipt_verified_awaiting_bank", "manual_review"):
+        _notify_admin_telegram_p2p(upd_intent, ocr_result=ocr_result, evaluation=evaluation)
+
+    http_code = 200 if outcome.get("status") != "rejected_receipt" else 422
+    return jsonify(sanitize_for_json({
+        "success": outcome.get("status") != "rejected_receipt",
+        "status": outcome.get("status"),
+        "auto_activated": bool(outcome.get("auto_activated")),
+        "reasons": outcome.get("reasons") or [],
+        "intent": _public_intent_view(upd_intent),
+    })), http_code
+
+
+@app.route("/api/payments/p2p/humo-webhook", methods=["POST"])
+def p2p_humo_webhook():
+    """HMAC-authenticated webhook receiving incoming credits from humo_userbot.py."""
+    cfg = get_p2p_config()
+    raw_body = request.get_data(cache=True) or b""
+    sig = request.headers.get("X-P2P-Signature", "").strip()
+    hdr_secret = request.headers.get("X-P2P-Webhook-Secret", "").strip()
+
+    sig_ok = verify_p2p_webhook_signature(raw_body, sig, cfg["webhook_secret"]) if sig else False
+    sec_ok = hmac.compare_digest(hdr_secret, cfg["webhook_secret"]) if hdr_secret else False
+    if not (sig_ok or sec_ok):
+        return jsonify({"success": False, "error": "Invalid webhook signature."}), 401
+
+    data = request.get_json(silent=True) or {}
+    raw_text = str(data.get("text") or "").strip()
+    if not raw_text:
+        return jsonify({"success": False, "error": "Missing message text."}), 400
+
+    parsed = parse_humobot_message(raw_text)
+    if not parsed:
+        return jsonify({"success": True, "ignored": True, "reason": "Not an incoming credit message."})
+
+    if parsed.get("card_last4") and cfg["card_last4"] and parsed["card_last4"] != cfg["card_last4"]:
+        return jsonify({
+            "success": True,
+            "ignored": True,
+            "reason": f"Card *{parsed['card_last4']} does not match configured *{cfg['card_last4']}.",
+        })
+
+    res = growth_store.ingest_humo_credit(parsed, source=str(data.get("source") or "userbot")[:32])
+    if res.get("matched") and res.get("intent") and res.get("payment"):
+        _trigger_p2p_paid_notifications(res["intent"], res["payment"], res.get("subscription"))
+    return jsonify(sanitize_for_json({
+        "success": True,
+        "duplicate": bool(res.get("duplicate")),
+        "matched": bool(res.get("matched")),
+        "tx_id": (res.get("tx") or {}).get("tx_id"),
+        "matched_intent_id": (res.get("intent") or {}).get("intent_id") if res.get("matched") else "",
+    }))
+
+
+@app.route("/api/admin/p2p", methods=["GET"])
+@require_admin
+def admin_p2p_list():
+    cfg = get_p2p_config()
+    status_flt = request.args.get("status") or "all"
+    return jsonify(sanitize_for_json({
+        "success": True,
+        "intents": growth_store.list_p2p_intents(status=status_flt, limit=100),
+        "humo_txs": growth_store.list_humo_incoming_txs(limit=100),
+        "config": {
+            "card_configured": cfg["card_configured"],
+            "card_masked": cfg["card_masked"],
+            "card_last4": cfg["card_last4"],
+            "card_holder": cfg["card_holder"],
+            "ocr_configured": cfg["ocr_configured"],
+            "gemini_ocr_model": cfg["gemini_ocr_model"],
+            "use_unique_offset": cfg["use_unique_offset"],
+            "admin_telegram_configured": bool(cfg["admin_telegram_chat_id"]),
+            "webhook_secret_explicit": cfg["webhook_secret_explicit"],
+        },
+    }))
+
+
+@app.route("/api/admin/p2p/<intent_id>/approve", methods=["POST"])
+@require_admin
+def admin_p2p_approve(intent_id: str):
+    data = request.get_json(silent=True) or {}
+    note = str(data.get("note") or "Approved in Admin Dashboard").strip()
+    upd, payment, sub = growth_store.finalize_p2p_intent_paid(
+        intent_id,
+        approved_by=get_current_user() or "admin",
+        note=note,
+    )
+    if not upd:
+        return jsonify({"success": False, "error": "Payment intent not found."}), 404
+    if payment:
+        _trigger_p2p_paid_notifications(upd, payment, sub)
+    return jsonify(sanitize_for_json({
+        "success": True,
+        "intent": upd,
+        "payment": payment,
+        "subscription": sub,
+    }))
+
+
+@app.route("/api/admin/p2p/<intent_id>/reject", methods=["POST"])
+@require_admin
+def admin_p2p_reject(intent_id: str):
+    data = request.get_json(silent=True) or {}
+    reason = str(data.get("reason") or "Rejected by admin").strip()
+    upd = growth_store.reject_p2p_intent(intent_id, reason=reason, rejected_by=get_current_user() or "admin")
+    if not upd:
+        return jsonify({"success": False, "error": "Payment intent not found."}), 404
+    return jsonify(sanitize_for_json({"success": True, "intent": upd}))
+
+
+@app.route("/api/admin/p2p/humo-ingest", methods=["POST"])
+@require_admin
+def admin_p2p_humo_ingest():
+    data = request.get_json(silent=True) or {}
+    raw_text = str(data.get("text") or "").strip()
+    parsed = parse_humobot_message(raw_text)
+    if not parsed:
+        return jsonify({"success": False, "error": "Could not parse an incoming @HUMOcardbot credit notification."}), 400
+    res = growth_store.ingest_humo_credit(parsed, source="admin_paste")
+    if res.get("matched") and res.get("intent") and res.get("payment"):
+        _trigger_p2p_paid_notifications(res["intent"], res["payment"], res.get("subscription"))
+    return jsonify(sanitize_for_json({
+        "success": True,
+        "parsed": parsed,
+        **res,
+    }))
 
 
 def _wants_json_error() -> bool:

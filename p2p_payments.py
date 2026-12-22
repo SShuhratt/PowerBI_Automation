@@ -1,0 +1,538 @@
+"""
+p2p_payments.py - Temporary Personal Humo Card P2P Payment Engine
+Handles:
+- Live CBU.uz UZS conversion rounded to nearest 1,000 UZS
+- Strict incoming-credit parsing for @HUMOcardbot notifications
+- HMAC-SHA256 webhook signature verification for the read-only Telethon userbot
+- Gemini Multimodal Receipt OCR (gemini-4-hydrogen via google-genai Interactions API)
+  with anti-tampering and deterministic rule checks across all Uzbek payment apps/banks.
+"""
+
+import os
+import re
+import json
+import hmac
+import base64
+import hashlib
+import time
+from datetime import datetime, timezone, timedelta
+from typing import Any, Dict, List, Optional, Tuple
+
+UZS_DEFAULT_RATE = 12850.0
+TASHKENT_TZ = timezone(timedelta(hours=5))
+
+PLAN_BILLING_USD = {
+    "pro": {
+        "monthly": (19.0, 1),
+        "annual": (180.0, 12),   # $15/mo billed annually
+    },
+    "business": {
+        "monthly": (59.0, 1),
+        "annual": (564.0, 12),   # $47/mo billed annually
+    },
+}
+
+RECEIPT_OCR_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "is_payment_receipt": {
+            "type": "boolean",
+            "description": "True only if this image or PDF is a bank/payment app transfer receipt or check.",
+        },
+        "status": {
+            "type": "string",
+            "enum": ["success", "pending", "failed", "unknown"],
+            "description": "Transaction completion status printed on the receipt.",
+        },
+        "amount_uzs": {
+            "type": ["number", "null"],
+            "description": "Transferred amount in UZS as a plain number (no spaces or currency symbols). Ignore commission/fee unless only total is shown.",
+        },
+        "currency": {
+            "type": "string",
+            "description": "Currency printed on the receipt (e.g., UZS, USD).",
+        },
+        "recipient_card_last4": {
+            "type": "string",
+            "description": "Last 4 digits of the recipient/destination card if visible (e.g., '6751'). Empty string if not visible.",
+        },
+        "recipient_name": {
+            "type": "string",
+            "description": "Recipient name printed on the receipt, or empty string.",
+        },
+        "sender_name": {
+            "type": "string",
+            "description": "Sender name printed on the receipt, or empty string.",
+        },
+        "sender_card_last4": {
+            "type": "string",
+            "description": "Last 4 digits of the sender card if visible, or empty string.",
+        },
+        "payment_app": {
+            "type": "string",
+            "description": "Detected payment app or bank (e.g., Payme, Click, Hamkorbank, TBC, Anorbank, Ipak Yuli, Kapitalbank, Humo, etc.).",
+        },
+        "transaction_id": {
+            "type": "string",
+            "description": "Unique receipt, check, RRN, fiscal, or transaction ID printed on the check. Empty string if absent.",
+        },
+        "timestamp_raw": {
+            "type": "string",
+            "description": "Exact date and time text printed on the receipt.",
+        },
+        "confidence": {
+            "type": "number",
+            "description": "Confidence from 0.0 to 1.0 that the extracted receipt fields are genuine and legible.",
+        },
+        "tampering_detected": {
+            "type": "boolean",
+            "description": "True if there are signs of digital editing, font mismatches, misaligned digits, cut-and-paste artifacts, or fake screenshot overlays.",
+        },
+        "tampering_notes": {
+            "type": "string",
+            "description": "Short explanation if tampering_detected is true or confidence is low; otherwise empty string.",
+        },
+    },
+    "required": [
+        "is_payment_receipt",
+        "status",
+        "amount_uzs",
+        "currency",
+        "recipient_card_last4",
+        "payment_app",
+        "transaction_id",
+        "confidence",
+        "tampering_detected",
+    ],
+}
+
+_INCOMING_KEYWORDS = (
+    "to'ldirish",
+    "to‘ldirish",
+    "to`ldirish",
+    "toldirish",
+    "tushum",
+    "kirim",
+    "пополнение",
+    "зачисление",
+    "перевод на карту",
+    "credit",
+    "deposit",
+)
+
+_OUTGOING_MARKERS = (
+    "➖",
+    "yechish",
+    "to'lov",
+    "to‘lov",
+    "to`lov",
+    "tolov",
+    "xarid",
+    "chiqim",
+    "списание",
+    "оплата",
+    "покупка",
+    "перевод с карты",
+    "отмена",
+    "bekor",
+    "qaytarish",
+    "возврат",
+)
+
+
+def get_p2p_config() -> Dict[str, Any]:
+    raw_card = os.environ.get("P2P_CARD_NUMBER", "").strip()
+    digits = re.sub(r"\D", "", raw_card)
+    env_last4 = re.sub(r"\D", "", os.environ.get("P2P_CARD_LAST4", "6751").strip())
+    card_last4 = digits[-4:] if len(digits) >= 4 else (env_last4[-4:] if len(env_last4) >= 4 else "6751")
+    card_holder = os.environ.get("P2P_CARD_HOLDER", "AutoBI Studio").strip() or "AutoBI Studio"
+    use_unique_offset = os.environ.get("P2P_USE_UNIQUE_OFFSET", "true").lower() in ("1", "true", "yes")
+    try:
+        ttl_min = max(10, min(180, int(os.environ.get("P2P_INTENT_TTL_MINUTES", "30") or 30)))
+    except Exception:
+        ttl_min = 30
+
+    explicit_secret = os.environ.get("P2P_WEBHOOK_SECRET", "").strip()
+    if explicit_secret:
+        webhook_secret = explicit_secret
+    else:
+        fallback_seed = os.environ.get("SECRET_KEY") or os.environ.get("WORKSPACE_PASSCODE", "autobi2026")
+        webhook_secret = hashlib.sha256(f"autobi_p2p_webhook_{fallback_seed}".encode("utf-8")).hexdigest()
+
+    gemini_api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    gemini_ocr_model = os.environ.get("GEMINI_OCR_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
+    admin_tg_chat_id = os.environ.get("ADMIN_TELEGRAM_CHAT_ID", "").strip()
+
+    formatted_card = " ".join(digits[i : i + 4] for i in range(0, len(digits), 4)) if len(digits) == 16 else raw_card
+    masked_card = f"9860 •••• •••• {card_last4}" if len(digits) < 16 else f"{digits[:4]} •••• •••• {card_last4}"
+
+    return {
+        "card_number": formatted_card,
+        "card_masked": masked_card,
+        "card_holder": card_holder,
+        "card_last4": card_last4,
+        "use_unique_offset": use_unique_offset,
+        "intent_ttl_minutes": ttl_min,
+        "webhook_secret": webhook_secret,
+        "webhook_secret_explicit": bool(explicit_secret),
+        "gemini_api_key": gemini_api_key,
+        "gemini_ocr_model": gemini_ocr_model,
+        "admin_telegram_chat_id": admin_tg_chat_id,
+        "card_configured": len(digits) >= 12,
+        "ocr_configured": bool(gemini_api_key),
+    }
+
+
+def get_live_uzs_rate() -> Tuple[float, Dict[str, Any]]:
+    """Fetch USD->UZS rate from CBU.uz with safe fallback to default."""
+    try:
+        from cbu_client import get_cbu_rates
+        rates, meta = get_cbu_rates()
+        usd = float((rates or {}).get("USD") or 0)
+        if usd > 1000:
+            return usd, dict(meta or {})
+    except Exception:
+        pass
+    return UZS_DEFAULT_RATE, {
+        "status": "fallback",
+        "date": datetime.now(TASHKENT_TZ).strftime("%d.%m.%Y"),
+        "provider": "Default fallback rate",
+    }
+
+
+def compute_plan_uzs_quote(plan: str, billing_cycle: str = "monthly") -> Dict[str, Any]:
+    """Compute UZS quote rounded strictly to the nearest 1,000 UZS."""
+    p = str(plan or "pro").strip().lower()
+    if p not in PLAN_BILLING_USD:
+        raise ValueError(f"Unsupported paid plan '{plan}'. Choose 'pro' or 'business'.")
+    cyc = str(billing_cycle or "monthly").strip().lower()
+    if cyc not in ("monthly", "annual"):
+        cyc = "monthly"
+
+    amount_usd, period_months = PLAN_BILLING_USD[p][cyc]
+    usd_rate, meta = get_live_uzs_rate()
+    base_amount_uzs = int(round((amount_usd * usd_rate) / 1000.0) * 1000)
+
+    return {
+        "plan": p,
+        "billing_cycle": cyc,
+        "period_months": period_months,
+        "amount_usd": round(amount_usd, 2),
+        "usd_uzs_rate": round(usd_rate, 2),
+        "rate_date": str(meta.get("date") or datetime.now(TASHKENT_TZ).strftime("%d.%m.%Y")),
+        "rate_provider": str(meta.get("provider") or "Central Bank of Uzbekistan (CBU.uz)"),
+        "base_amount_uzs": base_amount_uzs,
+    }
+
+
+def _parse_uzs_amount(raw_num: str) -> Optional[float]:
+    """Parse Uzbek/CIS European/US formatted amounts like '600.000,00' or '245 147.00'."""
+    s = re.sub(r"[\s\u00a0\u202f']+", "", str(raw_num or "").strip())
+    if not s or not re.search(r"\d", s):
+        return None
+    if "." in s and "," in s:
+        last_dot = s.rfind(".")
+        last_comma = s.rfind(",")
+        if last_comma > last_dot:
+            # European/CIS: 600.000,00
+            if len(s) - last_comma - 1 == 2:
+                s = s.replace(".", "").replace(",", ".")
+            else:
+                s = s.replace(".", "").replace(",", "")
+        else:
+            # US: 600,000.00
+            if len(s) - last_dot - 1 == 2:
+                s = s.replace(",", "")
+            else:
+                s = s.replace(",", "").replace(".", "")
+    elif "," in s:
+        parts = s.split(",")
+        if len(parts) == 2 and len(parts[1]) in (1, 2):
+            s = parts[0] + "." + parts[1]
+        elif all(len(p) == 3 for p in parts[1:]):
+            s = "".join(parts)
+        else:
+            s = s.replace(",", ".")
+    elif "." in s:
+        parts = s.split(".")
+        if len(parts) == 2 and len(parts[1]) in (1, 2):
+            s = parts[0] + "." + parts[1]
+        elif all(len(p) == 3 for p in parts[1:]):
+            s = "".join(parts)
+    try:
+        val = float(s)
+        return round(val, 2) if val > 0 else None
+    except ValueError:
+        return None
+
+
+def _parse_humo_timestamp(text: str) -> Tuple[str, float]:
+    """Extract timestamp like '20:58 17.10.2026' (Asia/Tashkent UTC+5) to UTC Unix timestamp."""
+    # Format 1: HH:MM DD.MM.YYYY
+    m = re.search(r"(\d{1,2}:\d{2})\s+(\d{2}\.\d{2}\.\d{4})", text)
+    if m:
+        raw = f"{m.group(1)} {m.group(2)}"
+        try:
+            dt = datetime.strptime(raw, "%H:%M %d.%m.%Y").replace(tzinfo=TASHKENT_TZ)
+            return raw, dt.astimezone(timezone.utc).timestamp()
+        except ValueError:
+            pass
+    # Format 2: DD.MM.YYYY HH:MM
+    m2 = re.search(r"(\d{2}\.\d{2}\.\d{4})\s+(\d{1,2}:\d{2})", text)
+    if m2:
+        raw = f"{m2.group(1)} {m2.group(2)}"
+        try:
+            dt = datetime.strptime(raw, "%d.%m.%Y %H:%M").replace(tzinfo=TASHKENT_TZ)
+            return raw, dt.astimezone(timezone.utc).timestamp()
+        except ValueError:
+            pass
+    # Format 3: YYYY-MM-DD HH:MM
+    m3 = re.search(r"(\d{4}-\d{2}-\d{2})\s+(\d{1,2}:\d{2})", text)
+    if m3:
+        raw = f"{m3.group(1)} {m3.group(2)}"
+        try:
+            dt = datetime.strptime(raw, "%Y-%m-%d %H:%M").replace(tzinfo=TASHKENT_TZ)
+            return raw, dt.astimezone(timezone.utc).timestamp()
+        except ValueError:
+            pass
+    return "", time.time()
+
+
+def parse_humobot_message(text: str) -> Optional[Dict[str, Any]]:
+    """
+    Strictly parse incoming credit notifications from @HUMOcardbot.
+    Example accepted message:
+        🎉 To'ldirish
+        ➕ 600.000,00 UZS
+        📍 HAMKORBANK PAYME AJ
+        💳 HUMOCARD *6751
+        🕓 20:58 17.10.2026
+    Returns None for outgoing spends, balance notices, or unrelated messages.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    low = raw.lower()
+
+    # Reject any outgoing/debit/cancellation notification immediately
+    for marker in _OUTGOING_MARKERS:
+        if marker in low or marker in raw:
+            return None
+
+    has_plus = "➕" in raw
+    has_incoming_kw = any(kw in low for kw in _INCOMING_KEYWORDS)
+    if not (has_plus or has_incoming_kw):
+        return None
+
+    # Prefer the amount right after ➕ if present
+    amount_uzs: Optional[float] = None
+    m_plus = re.search(r"➕\s*([0-9][0-9\s\u00a0\u202f.,']*)\s*(?:UZS|uzs|so['‘`]?m|сум)?", raw)
+    if m_plus:
+        amount_uzs = _parse_uzs_amount(m_plus.group(1))
+    if amount_uzs is None:
+        m_amt = re.search(r"([0-9][0-9\s\u00a0\u202f.,']*)\s*(?:UZS|uzs|so['‘`]?m|сум)", raw)
+        if m_amt:
+            amount_uzs = _parse_uzs_amount(m_amt.group(1))
+    if amount_uzs is None or amount_uzs <= 0:
+        return None
+
+    # Extract destination card last 4 digits
+    card_last4 = ""
+    m_card = re.search(r"(?:HUMOCARD|HUMO|CARD|💳)[^\d*]{0,16}\*(\d{4})", raw, re.IGNORECASE)
+    if not m_card:
+        m_card = re.search(r"\*(\d{4})", raw)
+    if not m_card:
+        m_card = re.search(r"9860[\d\s*•]{4,16}(\d{4})", raw)
+    if m_card:
+        card_last4 = m_card.group(1)
+
+    # Extract merchant / source app line (📍 ...)
+    source_app = ""
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if "📍" in stripped:
+            source_app = stripped.replace("📍", "").strip()[:120]
+            break
+
+    tx_time_raw, tx_timestamp = _parse_humo_timestamp(raw)
+    hash_input = f"{card_last4}|{amount_uzs:.2f}|{tx_time_raw}|{source_app}".encode("utf-8")
+    raw_hash = hashlib.sha256(hash_input).hexdigest()
+
+    return {
+        "amount_uzs": amount_uzs,
+        "currency": "UZS",
+        "card_last4": card_last4,
+        "source_app": source_app,
+        "tx_time_raw": tx_time_raw,
+        "tx_timestamp": tx_timestamp,
+        "raw_hash": raw_hash,
+        "raw_text": raw[:600],
+    }
+
+
+def verify_p2p_webhook_signature(raw_body: bytes, signature: str, secret: str) -> bool:
+    """Verify HMAC-SHA256 webhook signature in constant time."""
+    if not secret or not signature:
+        return False
+    sig = signature.strip()
+    if sig.lower().startswith("sha256="):
+        sig = sig[7:]
+    expected = hmac.new(secret.encode("utf-8"), raw_body or b"", hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected.lower(), sig.lower())
+
+
+def verify_receipt_with_gemini(
+    file_bytes: bytes,
+    mime_type: str,
+    expected_exact_uzs: float,
+    expected_base_uzs: float,
+    expected_card_last4: str = "6751",
+) -> Dict[str, Any]:
+    """
+    Analyze an uploaded payment receipt (PNG/JPG/WEBP/PDF) from any Uzbek bank/app
+    using Gemini multimodal structured output via the official google-genai Interactions API.
+    """
+    cfg = get_p2p_config()
+    if not cfg["gemini_api_key"]:
+        return {
+            "available": False,
+            "ocr_status": "manual_review_no_api_key",
+            "reason": "Gemini OCR API key is not configured yet; receipt queued for manual admin review.",
+        }
+
+    try:
+        from google import genai
+    except Exception:
+        return {
+            "available": False,
+            "ocr_status": "manual_review_sdk_missing",
+            "reason": "google-genai SDK is not installed; receipt queued for manual admin review.",
+        }
+
+    prompt = (
+        "You are a strict financial receipt OCR verifier for Uzbekistan card-to-card (P2P) payments.\n"
+        "Inspect the attached image or PDF receipt carefully — it may come from any payment app or bank "
+        "(e.g., Payme, Click, Hamkorbank, TBC, Anorbank, Kapitalbank, Ipak Yuli, Apelsin, Xazna, etc.) "
+        "in Uzbek (Latin/Cyrillic), Russian, or English.\n"
+        "Extract ONLY facts visibly printed on the receipt. Never guess missing digits.\n"
+        f"Context for verification (do NOT copy blindly if the receipt shows something different): "
+        f"expected payment is either {int(round(expected_exact_uzs))} UZS or {int(round(expected_base_uzs))} UZS "
+        f"to HUMO card ending in *{expected_card_last4}.\n"
+        "Set tampering_detected=true if the image looks digitally edited, has mismatched fonts/alignments on numbers, "
+        "looks like a fake overlay, or is not a real payment receipt."
+    )
+
+    media_type = "document" if mime_type == "application/pdf" else "image"
+    b64_data = base64.b64encode(file_bytes).decode("ascii")
+
+    try:
+        client = genai.Client(api_key=cfg["gemini_api_key"])
+        interaction = client.interactions.create(
+            model=cfg["gemini_ocr_model"],
+            input=[
+                {"type": "text", "text": prompt},
+                {"type": media_type, "data": b64_data, "mime_type": mime_type},
+            ],
+            response_format={
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": RECEIPT_OCR_SCHEMA,
+            },
+            store=False,
+        )
+        raw_out = (interaction.output_text or "").strip()
+        if raw_out.startswith("```"):
+            raw_out = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_out, flags=re.IGNORECASE | re.DOTALL).strip()
+        extracted = json.loads(raw_out)
+        if not isinstance(extracted, dict):
+            raise ValueError("Structured output was not a JSON object.")
+        return {
+            "available": True,
+            "ocr_status": "ok",
+            "model": cfg["gemini_ocr_model"],
+            "extracted": extracted,
+        }
+    except Exception as exc:
+        return {
+            "available": False,
+            "ocr_status": "manual_review_ocr_error",
+            "reason": f"OCR analysis could not complete ({type(exc).__name__}); queued for admin review.",
+        }
+
+
+def evaluate_receipt_against_intent(
+    ocr_result: Dict[str, Any],
+    intent: Dict[str, Any],
+    expected_card_last4: str = "6751",
+) -> Dict[str, Any]:
+    """Deterministically verify Gemini OCR output against a pending P2P payment intent."""
+    if not ocr_result or not ocr_result.get("available"):
+        return {
+            "passed": False,
+            "matched_amount_uzs": 0.0,
+            "amount_mode": "unavailable",
+            "reasons": [ocr_result.get("reason") or "OCR unavailable; queued for manual review."],
+        }
+
+    ext = ocr_result.get("extracted") or {}
+    reasons: List[str] = []
+
+    if not ext.get("is_payment_receipt"):
+        reasons.append("Uploaded file does not appear to be a valid payment receipt.")
+
+    status = str(ext.get("status") or "unknown").strip().lower()
+    if status != "success":
+        reasons.append(f"Receipt status is '{status}' (must be completed/successful).")
+
+    if ext.get("tampering_detected"):
+        note = str(ext.get("tampering_notes") or "").strip()
+        reasons.append(f"Possible receipt tampering detected.{(' ' + note) if note else ''}")
+
+    try:
+        conf = float(ext.get("confidence") or 0.0)
+    except (TypeError, ValueError):
+        conf = 0.0
+    if conf < 0.70:
+        reasons.append(f"Receipt legibility confidence too low ({conf:.0%}). Please upload a clearer screenshot.")
+
+    try:
+        ocr_amount = float(ext.get("amount_uzs") or 0.0)
+    except (TypeError, ValueError):
+        ocr_amount = 0.0
+
+    currency = str(ext.get("currency") or "UZS").strip().upper()
+    if ocr_amount <= 0:
+        reasons.append("Could not read a valid transfer amount from the receipt.")
+    elif currency and currency not in ("UZS", "SUM", "SO'M", "SO‘M", "СУМ"):
+        reasons.append(f"Unsupported receipt currency '{currency}'. Expected UZS.")
+
+    rec_last4 = re.sub(r"\D", "", str(ext.get("recipient_card_last4") or ""))[-4:]
+    exp_last4 = re.sub(r"\D", "", str(expected_card_last4 or ""))[-4:]
+    if rec_last4 and exp_last4 and rec_last4 != exp_last4:
+        reasons.append(f"Recipient card on receipt (*{rec_last4}) does not match expected card (*{exp_last4}).")
+
+    exact_uzs = float(intent.get("exact_amount_uzs") or 0.0)
+    base_uzs = float(intent.get("base_amount_uzs") or 0.0)
+    amount_mode = "mismatch"
+    matched_amount = 0.0
+
+    if ocr_amount > 0:
+        if exact_uzs > 0 and abs(ocr_amount - exact_uzs) <= 50.0:
+            amount_mode = "exact"
+            matched_amount = exact_uzs
+        elif base_uzs > 0 and abs(ocr_amount - base_uzs) <= 50.0:
+            amount_mode = "base"
+            matched_amount = base_uzs
+        else:
+            reasons.append(
+                f"Receipt amount ({int(round(ocr_amount)):,} UZS) does not match expected "
+                f"{int(round(exact_uzs)):,} UZS or {int(round(base_uzs)):,} UZS."
+            )
+
+    return {
+        "passed": len(reasons) == 0,
+        "matched_amount_uzs": matched_amount,
+        "amount_mode": amount_mode,
+        "confidence": conf,
+        "reasons": reasons,
+    }

@@ -331,6 +331,86 @@
                     <td>${esc(p.reference || '—')}</td>
                 </tr>
             `).join('') : '<tr><td colspan="8" style="text-align:center;color:var(--text-muted);">No payments recorded yet.</td></tr>';
+            await loadP2pQueue();
+        }
+
+        async function loadP2pQueue() {
+            const badge = document.getElementById('admP2pConfigBadge');
+            const intentsBody = document.getElementById('admP2pIntentsTbody');
+            const humoBody = document.getElementById('admHumoTxsTbody');
+            const humoCnt = document.getElementById('admHumoTxCount');
+            if (!intentsBody) return;
+            const res = await fetch('/api/admin/p2p');
+            const json = await res.json();
+            if (!res.ok || !json.success) return;
+            const cfg = json.config || {};
+            if (badge) {
+                const parts = [
+                    cfg.card_configured ? `Card *${cfg.card_last4}` : `Card *${cfg.card_last4} (set P2P_CARD_NUMBER)`,
+                    cfg.ocr_configured ? `OCR: ${cfg.gemini_ocr_model}` : 'OCR: pending GEMINI_API_KEY',
+                    cfg.admin_telegram_configured ? 'TG Admin: ON' : 'TG Admin: off',
+                ];
+                badge.textContent = parts.join(' · ');
+            }
+            const intents = json.intents || [];
+            intentsBody.innerHTML = intents.length ? intents.map((it) => {
+                const ext = it.ocr_extracted || {};
+                const ocrEval = it.ocr_evaluation || {};
+                const ocrTxt = ext.amount_uzs
+                    ? `${ocrEval.passed ? '✅' : '⚠️'} ${esc(ext.payment_app || 'Check')} · ${Math.round(Number(ext.amount_uzs)).toLocaleString().replace(/,/g, ' ')} UZS · *${esc(ext.recipient_card_last4 || '?')}`
+                    : (it.ocr_status ? esc(it.ocr_status) : '—');
+                const canAct = it.status !== 'paid' && it.status !== 'rejected';
+                const actions = canAct
+                    ? `<button type="button" class="btn btn-emerald p2p-adm-approve" data-intent-id="${esc(it.intent_id)}" style="padding:4px 8px;font-size:11px;">Approve</button>
+                       <button type="button" class="btn btn-secondary p2p-adm-reject" data-intent-id="${esc(it.intent_id)}" style="padding:4px 8px;font-size:11px;">Reject</button>`
+                    : esc(it.approved_by || it.payment_id || '—');
+                return `
+                    <tr>
+                        <td style="white-space:nowrap;">${esc(fmtTs(it.created_at))}</td>
+                        <td><code>${esc(it.intent_id)}</code></td>
+                        <td>${esc(it.email)}</td>
+                        <td>${esc(it.plan.toUpperCase())} (${it.period_months}m)</td>
+                        <td><strong>${Math.round(it.exact_amount_uzs).toLocaleString().replace(/,/g, ' ')} UZS</strong><br><span style="font-size:11px;color:var(--text-muted);">base ${Math.round(it.base_amount_uzs).toLocaleString().replace(/,/g, ' ')}</span></td>
+                        <td style="font-size:12px;">${ocrTxt}</td>
+                        <td><span class="prep-tag ${it.status === 'paid' ? 'tag-ok' : (it.status === 'rejected' || it.status === 'expired' ? 'tag-warn' : 'tag-muted')}">${esc(it.status)}</span></td>
+                        <td style="white-space:nowrap;">${actions}</td>
+                    </tr>
+                `;
+            }).join('') : '<tr><td colspan="8" style="text-align:center;color:var(--text-muted);">No Humo P2P intents yet.</td></tr>';
+
+            intentsBody.querySelectorAll('.p2p-adm-approve').forEach((btn) => {
+                btn.addEventListener('click', async () => {
+                    const id = btn.getAttribute('data-intent-id');
+                    btn.disabled = true;
+                    await fetch(`/api/admin/p2p/${encodeURIComponent(id)}/approve`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) });
+                    loadPayments();
+                    loadUsers();
+                    loadOverview();
+                    loadEmails();
+                });
+            });
+            intentsBody.querySelectorAll('.p2p-adm-reject').forEach((btn) => {
+                btn.addEventListener('click', async () => {
+                    const id = btn.getAttribute('data-intent-id');
+                    btn.disabled = true;
+                    await fetch(`/api/admin/p2p/${encodeURIComponent(id)}/reject`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reason: 'Rejected in Admin Dashboard' }) });
+                    loadP2pQueue();
+                });
+            });
+
+            const txs = json.humo_txs || [];
+            if (humoCnt) humoCnt.textContent = `${txs.length} tx`;
+            if (humoBody) {
+                humoBody.innerHTML = txs.length ? txs.map((tx) => `
+                    <tr>
+                        <td style="white-space:nowrap;">${esc(tx.tx_time_raw || fmtTs(tx.tx_timestamp))}</td>
+                        <td><strong>${Math.round(tx.amount_uzs).toLocaleString().replace(/,/g, ' ')} UZS</strong></td>
+                        <td>*${esc(tx.card_last4)}</td>
+                        <td style="font-size:12px;">${esc(tx.source_app || tx.source)}</td>
+                        <td>${tx.matched_intent_id ? `<code>${esc(tx.matched_intent_id)}</code>` : '<span style="color:var(--text-muted);">unmatched</span>'}</td>
+                    </tr>
+                `).join('') : '<tr><td colspan="5" style="text-align:center;color:var(--text-muted);">No incoming @HUMOcardbot deposits yet.</td></tr>';
+            }
         }
 
         async function loadInteractions() {
@@ -501,6 +581,36 @@
                     ? `Result: ${json.log.status} (${json.log.provider})`
                     : (json.error || 'Failed to send test email.');
             }
+            loadEmails();
+        });
+
+        // Manual @HUMOcardbot paste ingest form
+        document.getElementById('admHumoIngestForm')?.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const out = document.getElementById('admHumoIngestResult');
+            const text = (document.getElementById('admHumoIngestText')?.value || '').trim();
+            if (!text) return;
+            const res = await fetch('/api/admin/p2p/humo-ingest', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ text }),
+            });
+            const json = await res.json();
+            if (out) {
+                if (!res.ok || !json.success) {
+                    out.textContent = json.error || 'Could not parse message.';
+                } else if (json.duplicate) {
+                    out.textContent = 'Duplicate notification ignored (already logged).';
+                } else if (json.matched) {
+                    out.textContent = `Matched & activated intent ${json.intent?.intent_id}! Thank-you email queued.`;
+                    document.getElementById('admHumoIngestText').value = '';
+                } else {
+                    out.textContent = `Logged unmatched deposit: ${Math.round(json.parsed?.amount_uzs || 0).toLocaleString().replace(/,/g, ' ')} UZS.`;
+                }
+            }
+            loadPayments();
+            loadUsers();
+            loadOverview();
             loadEmails();
         });
 

@@ -248,6 +248,63 @@
                     </table>
                 </div>
             </div>
+
+            <!-- Humo P2P Verification & Gemini OCR Queue -->
+            <div class="table-card" style="margin-top: 22px;">
+                <div class="prep-card-head" style="padding: 14px 18px; border-bottom: 1px solid var(--border-subtle); margin-bottom: 0;">
+                    <h4>🏦 Humo P2P Intents &amp; Gemini Receipt OCR Queue</h4>
+                    <span id="admP2pConfigBadge" class="prep-mini-pill">Checking P2P config...</span>
+                </div>
+                <div class="table-wrapper" tabindex="0" role="region" aria-label="Humo P2P payment intents">
+                    <table class="prep-table">
+                        <thead>
+                            <tr>
+                                <th>Created</th>
+                                <th>Intent</th>
+                                <th>Customer</th>
+                                <th>Plan</th>
+                                <th>Expected UZS</th>
+                                <th>Gemini OCR Check</th>
+                                <th>Status</th>
+                                <th>Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody id="admP2pIntentsTbody"></tbody>
+                    </table>
+                </div>
+            </div>
+
+            <div class="admin-charts-row" style="margin-top: 22px;">
+                <div class="table-card" style="margin: 0;">
+                    <div class="prep-card-head" style="padding: 14px 18px; border-bottom: 1px solid var(--border-subtle); margin-bottom: 0;">
+                        <h4>📩 Recent @HUMOcardbot Credits</h4>
+                        <span id="admHumoTxCount" class="prep-mini-pill">0 tx</span>
+                    </div>
+                    <div class="table-wrapper">
+                        <table class="prep-table">
+                            <thead>
+                                <tr>
+                                    <th>Received</th>
+                                    <th>Amount</th>
+                                    <th>Card</th>
+                                    <th>Source</th>
+                                    <th>Matched Intent</th>
+                                </tr>
+                            </thead>
+                            <tbody id="admHumoTxsTbody"></tbody>
+                        </table>
+                    </div>
+                </div>
+                <div class="prep-card" style="margin: 0;">
+                    <h4 style="margin-bottom: 8px;">⚡ Paste @HUMOcardbot Message</h4>
+                    <p style="font-size: 12.5px; color: var(--text-secondary); margin-bottom: 10px;">Fallback when userbot is paused: paste an incoming credit notification to parse, log, and auto-match.</p>
+                    <form id="admHumoIngestForm" class="auth-form">
+                        <textarea id="admHumoIngestText" rows="4" class="admin-filter-select" style="width: 100%; font-family: monospace; font-size: 12px;" placeholder="🎉 To'ldirish&#10;➕ 245.147,00 UZS&#10;📍 HAMKORBANK PAYME AJ&#10;💳 HUMOCARD *6751"></textarea>
+                        <button type="submit" class="btn btn-primary" style="margin-top: 8px; padding: 8px 14px; font-size: 12.5px;">Parse &amp; Reconcile Deposit</button>
+                    </form>
+                    <div id="admHumoIngestResult" style="margin-top: 8px; font-size: 12.5px; color: var(--text-secondary);"></div>
+                </div>
+            </div>
         </section>
 
         <!-- Tab 4: Feature & Section Analytics -->

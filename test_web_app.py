@@ -1866,6 +1866,200 @@ def test_custom_error_pages_and_api_json_errors():
     print("[PASS] test_custom_error_pages_and_api_json_errors (400/403/404/413/429/500/503 EN/RU/UZ HTML & API JSON)")
 
 
+def test_p2p_humo_payments_and_gemini_ocr():
+    """Verify @HUMOcardbot parser, unique UZS offset, HMAC webhook, Gemini OCR, anti-replay, and admin/Telegram approval."""
+    import hmac
+    import hashlib
+    import json
+    import os
+    import uuid
+    from unittest.mock import patch
+    from p2p_payments import parse_humobot_message, get_p2p_config
+    from growth_store import growth_store
+
+    # 1. Parse exact user-provided @HUMOcardbot incoming credit format
+    real_msg = (
+        "🎉 To'ldirish\n"
+        "➕ 600.000,00 UZS\n"
+        "📍 HAMKORBANK PAYME AJ\n"
+        "💳 HUMOCARD *6751\n"
+        "🕓 20:58 17.10.2026"
+    )
+    parsed = parse_humobot_message(real_msg)
+    assert parsed is not None
+    assert abs(parsed["amount_uzs"] - 600000.0) < 0.01
+    assert parsed["card_last4"] == "6751"
+    assert parsed["source_app"] == "HAMKORBANK PAYME AJ"
+    assert parsed["tx_time_raw"] == "20:58 17.10.2026"
+
+    # Reject outgoing / debit messages strictly
+    assert parse_humobot_message("💸 To'lov\n➖ 150.000,00 UZS\n💳 HUMOCARD *6751") is None
+    assert parse_humobot_message("Списание 45.000,00 UZS\nHUMOCARD *6751") is None
+    assert parse_humobot_message("Hello world") is None
+
+    # Verify zero 'uzum' wording in P2P checkout UI / i18n keys
+    with open(os.path.join(os.path.dirname(__file__), "static", "js", "p2p_checkout.js"), "r", encoding="utf-8") as f:
+        assert "uzum" not in f.read().lower()
+    with open(os.path.join(os.path.dirname(__file__), "static", "js", "i18n.js"), "r", encoding="utf-8") as f:
+        p2p_lines = [ln for ln in f.read().splitlines() if "p2p_" in ln]
+        assert p2p_lines and all("uzum" not in ln.lower() for ln in p2p_lines)
+
+    client = app.test_client()
+    admin_client = app.test_client()
+    assert admin_client.post("/api/auth/login", json={"passcode": os.environ.get("WORKSPACE_PASSCODE", "autobi2026")}).status_code == 200
+
+    # 2. Landing page includes checkout dialog & quote endpoint works
+    land_html = client.get("/").data.decode("utf-8")
+    assert "p2pCheckoutDialog" in land_html
+    assert "p2p_checkout.js" in land_html
+    q_res = client.get("/api/payments/p2p/quote")
+    assert q_res.status_code == 200
+    q_json = q_res.get_json()
+    assert q_json["quotes"]["pro"]["monthly"]["base_amount_uzs"] % 1000 == 0
+    assert q_json["quotes"]["business"]["monthly"]["base_amount_uzs"] % 1000 == 0
+
+    # 3. Create 2 concurrent intents -> unique 100..999 UZS offsets
+    email1 = f"p2p_u1_{uuid.uuid4().hex[:6]}@corp.uz"
+    email2 = f"p2p_u2_{uuid.uuid4().hex[:6]}@corp.uz"
+    i1_res = client.post("/api/payments/p2p/intent", json={"plan": "pro", "billing_cycle": "monthly", "email": email1, "password": "Password123!"})
+    assert i1_res.status_code == 200
+    it1 = i1_res.get_json()["intent"]
+    assert 100 <= it1["offset_uzs"] <= 999
+    assert it1["exact_amount_uzs"] == it1["base_amount_uzs"] + it1["offset_uzs"]
+
+    client2 = app.test_client()
+    i2_res = client2.post("/api/payments/p2p/intent", json={"plan": "pro", "billing_cycle": "monthly", "email": email2, "password": "Password123!"})
+    assert i2_res.status_code == 200
+    it2 = i2_res.get_json()["intent"]
+    assert it2["exact_amount_uzs"] != it1["exact_amount_uzs"]
+
+    # 4. Fast Path A: Signed HMAC @HUMOcardbot webhook auto-activates intent 1
+    cfg = get_p2p_config()
+    amt1_fmt = f"{it1['exact_amount_uzs']:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    wh_payload = json.dumps({
+        "text": f"🎉 To'ldirish\n➕ {amt1_fmt} UZS\n📍 CLICK P2P\n💳 HUMOCARD *{cfg['card_last4']}\n🕓 14:15 22.12.2026",
+        "source": "userbot",
+    }).encode("utf-8")
+    sig = hmac.new(cfg["webhook_secret"].encode("utf-8"), wh_payload, hashlib.sha256).hexdigest()
+
+    # Bad signature rejected
+    assert client.post("/api/payments/p2p/humo-webhook", data=wh_payload, content_type="application/json", headers={"X-P2P-Signature": "sha256=bad"}).status_code == 401
+    # Valid signature matches & activates
+    wh_ok = client.post("/api/payments/p2p/humo-webhook", data=wh_payload, content_type="application/json", headers={"X-P2P-Signature": f"sha256={sig}"})
+    assert wh_ok.status_code == 200
+    assert wh_ok.get_json()["matched"] is True
+    assert wh_ok.get_json()["matched_intent_id"] == it1["intent_id"]
+    # Replay ignored cleanly
+    wh_dup = client.post("/api/payments/p2p/humo-webhook", data=wh_payload, content_type="application/json", headers={"X-P2P-Signature": f"sha256={sig}"})
+    assert wh_dup.status_code == 200 and wh_dup.get_json()["duplicate"] is True
+    # Confirm subscription active
+    assert growth_store.get_subscription(email1)["status"] == "active"
+    assert growth_store.get_subscription(email1)["plan"] == "pro"
+
+    # 5. Fast Path B: Mocked Gemini OCR receipt upload (rounded base price, no offset!)
+    fake_png = b"\x89PNG\r\n\x1a\n" + b"0" * 64 + uuid.uuid4().bytes
+    mock_ok_ocr = {
+        "available": True,
+        "ocr_status": "ok",
+        "model": "gemini-4-hydrogen",
+        "extracted": {
+            "is_payment_receipt": True,
+            "status": "success",
+            "amount_uzs": float(it2["base_amount_uzs"]),
+            "currency": "UZS",
+            "recipient_card_last4": cfg["card_last4"],
+            "payment_app": "Payme",
+            "transaction_id": f"TX-{uuid.uuid4().hex[:8].upper()}",
+            "confidence": 0.96,
+            "tampering_detected": False,
+            "tampering_notes": "",
+        },
+    }
+    with patch("web_app.verify_receipt_with_gemini", return_value=mock_ok_ocr):
+        up_res = client2.post(
+            f"/api/payments/p2p/intent/{it2['intent_id']}/receipt",
+            data={"file": (io.BytesIO(fake_png), "payme_check.png")},
+            content_type="multipart/form-data",
+        )
+    assert up_res.status_code == 200
+    assert up_res.get_json()["status"] == "receipt_verified_awaiting_bank"
+
+    # Duplicate receipt file blocked with 409 on a new intent
+    email3 = f"p2p_u3_{uuid.uuid4().hex[:6]}@corp.uz"
+    client3 = app.test_client()
+    it3 = client3.post("/api/payments/p2p/intent", json={"plan": "pro", "billing_cycle": "monthly", "email": email3, "password": "Password123!"}).get_json()["intent"]
+    dup_up = client3.post(
+        f"/api/payments/p2p/intent/{it3['intent_id']}/receipt",
+        data={"file": (io.BytesIO(fake_png), "payme_check.png")},
+        content_type="multipart/form-data",
+    )
+    assert dup_up.status_code == 409
+
+    # Tampered receipt rejected with 422
+    tampered_png = b"\x89PNG\r\n\x1a\n" + b"1" * 64 + uuid.uuid4().bytes
+    mock_tampered = {
+        "available": True,
+        "ocr_status": "ok",
+        "model": "gemini-4-hydrogen",
+        "extracted": {
+            "is_payment_receipt": True,
+            "status": "success",
+            "amount_uzs": float(it3["exact_amount_uzs"]),
+            "currency": "UZS",
+            "recipient_card_last4": cfg["card_last4"],
+            "payment_app": "Click",
+            "transaction_id": f"TX-{uuid.uuid4().hex[:8].upper()}",
+            "confidence": 0.92,
+            "tampering_detected": True,
+            "tampering_notes": "Edited digits font mismatch",
+        },
+    }
+    with patch("web_app.verify_receipt_with_gemini", return_value=mock_tampered):
+        bad_up = client3.post(
+            f"/api/payments/p2p/intent/{it3['intent_id']}/receipt",
+            data={"file": (io.BytesIO(tampered_png), "fake.png")},
+            content_type="multipart/form-data",
+        )
+    assert bad_up.status_code == 422
+
+    # When @HUMOcardbot reports the rounded base amount for receipt-verified it2 -> auto-activates!
+    amt2_fmt = f"{it2['base_amount_uzs']:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    wh2_payload = json.dumps({
+        "text": f"🎉 To'ldirish\n➕ {amt2_fmt} UZS\n📍 HAMKORBANK PAYME AJ\n💳 HUMOCARD *{cfg['card_last4']}\n🕓 14:19 22.12.2026",
+    }).encode("utf-8")
+    sig2 = hmac.new(cfg["webhook_secret"].encode("utf-8"), wh2_payload, hashlib.sha256).hexdigest()
+    wh2 = client.post("/api/payments/p2p/humo-webhook", data=wh2_payload, content_type="application/json", headers={"X-P2P-Signature": f"sha256={sig2}"})
+    assert wh2.status_code == 200 and wh2.get_json()["matched"] is True
+    assert wh2.get_json()["matched_intent_id"] == it2["intent_id"]
+    assert growth_store.get_subscription(email2)["status"] == "active"
+
+    # 6. Admin P2P list & 1-click approve for it3
+    adm_list = admin_client.get("/api/admin/p2p")
+    assert adm_list.status_code == 200
+    assert any(x["intent_id"] == it3["intent_id"] for x in adm_list.get_json()["intents"])
+    adm_ok = admin_client.post(f"/api/admin/p2p/{it3['intent_id']}/approve", json={})
+    assert adm_ok.status_code == 200 and adm_ok.get_json()["intent"]["status"] == "paid"
+    assert growth_store.get_subscription(email3)["status"] == "active"
+
+    # 7. Telegram admin callback_query approve + forwarded @HUMOcardbot message
+    email4 = f"p2p_u4_{uuid.uuid4().hex[:6]}@corp.uz"
+    it4 = app.test_client().post("/api/payments/p2p/intent", json={"plan": "business", "billing_cycle": "monthly", "email": email4, "password": "Password123!"}).get_json()["intent"]
+    with patch.dict(os.environ, {"ADMIN_TELEGRAM_CHAT_ID": "999888777"}):
+        with patch("telegram_client.send_telegram_message"), patch("web_app._answer_tg_callback"):
+            cb_res = client.post("/api/telegram/webhook", json={
+                "callback_query": {
+                    "id": "cb_test_1",
+                    "data": f"p2p_approve:{it4['intent_id']}",
+                    "message": {"chat": {"id": 999888777}},
+                }
+            })
+            assert cb_res.status_code == 200 and cb_res.get_json()["handled"] == "p2p_approved"
+    assert growth_store.get_subscription(email4)["status"] == "active"
+    assert growth_store.get_subscription(email4)["plan"] == "business"
+
+    print("[PASS] test_p2p_humo_payments_and_gemini_ocr (Humo parser, unique offset, HMAC webhook, Gemini OCR, anti-replay & Telegram approve)")
+
+
 if __name__ == "__main__":
     test_auth_flow()
     test_index_route()
@@ -1885,6 +2079,7 @@ if __name__ == "__main__":
     test_payments_and_email_notifications()
     test_realtime_events_and_exit_intent_trial()
     test_custom_error_pages_and_api_json_errors()
+    test_p2p_humo_payments_and_gemini_ocr()
     test_api_sample()
     test_api_upload_csv()
     test_session_persistence()

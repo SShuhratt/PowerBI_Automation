@@ -10,6 +10,7 @@ for lookups. Safe across multi-worker Gunicorn deployments via SQLite WAL.
 import os
 import time
 import uuid
+import random
 import sqlite3
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -139,6 +140,48 @@ class GrowthStore:
             """)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_email_created ON email_logs(created_at DESC);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_email_type ON email_logs(email_type);")
+
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS p2p_payment_intents (
+                    intent_id TEXT PRIMARY KEY,
+                    email_hash TEXT NOT NULL,
+                    plan TEXT NOT NULL,
+                    billing_cycle TEXT NOT NULL DEFAULT 'monthly',
+                    period_months INTEGER NOT NULL DEFAULT 1,
+                    amount_usd REAL NOT NULL,
+                    base_amount_uzs INTEGER NOT NULL,
+                    offset_uzs INTEGER NOT NULL DEFAULT 0,
+                    exact_amount_uzs INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    receipt_sha256 TEXT,
+                    receipt_tx_id TEXT,
+                    matched_humo_tx_id TEXT,
+                    payment_id TEXT,
+                    created_at REAL NOT NULL,
+                    expires_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    encrypted_meta TEXT NOT NULL
+                );
+            """)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_p2p_status_exact ON p2p_payment_intents(status, exact_amount_uzs);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_p2p_email_created ON p2p_payment_intents(email_hash, created_at DESC);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_p2p_receipt_sha ON p2p_payment_intents(receipt_sha256);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_p2p_receipt_tx ON p2p_payment_intents(receipt_tx_id);")
+
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS humo_incoming_txs (
+                    tx_id TEXT PRIMARY KEY,
+                    raw_hash TEXT NOT NULL UNIQUE,
+                    card_last4 TEXT NOT NULL,
+                    amount_uzs REAL NOT NULL,
+                    tx_timestamp REAL NOT NULL,
+                    matched_intent_id TEXT,
+                    created_at REAL NOT NULL,
+                    encrypted_meta TEXT NOT NULL
+                );
+            """)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_humo_match ON humo_incoming_txs(card_last4, matched_intent_id, amount_uzs);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_humo_created ON humo_incoming_txs(created_at DESC);")
 
     # ------------------------------------------------------------------
     # Subscriptions & Free Trial
@@ -1131,6 +1174,534 @@ class GrowthStore:
             "filter_options": inter_data["filter_options"],
             "funnel": funnel,
         }
+
+    # ------------------------------------------------------------------
+    # Personal Humo Card P2P Payment Intents & Deposit Ledger
+    # ------------------------------------------------------------------
+    def _row_to_p2p_intent(self, row: tuple, now: Optional[float] = None) -> Dict[str, Any]:
+        ts = float(now) if now is not None else time.time()
+        (
+            intent_id, email_hash, plan, billing_cycle, period_months, amount_usd,
+            base_amount_uzs, offset_uzs, exact_amount_uzs, status,
+            receipt_sha256, receipt_tx_id, matched_humo_tx_id, payment_id,
+            created_at, expires_at, updated_at, enc_meta
+        ) = row
+        meta = _safe_decrypt(enc_meta, f"p2p:{intent_id}".encode("ascii"))
+        eff_status = status
+        if eff_status == "pending" and expires_at and expires_at < ts:
+            eff_status = "expired"
+        return {
+            "intent_id": intent_id,
+            "email_hash": email_hash,
+            "email": normalize_email(meta.get("email", "")),
+            "full_name": (meta.get("full_name") or "").strip(),
+            "lang": meta.get("lang") or "en",
+            "card_last4": meta.get("card_last4") or "6751",
+            "usd_uzs_rate": float(meta.get("usd_uzs_rate") or UZS_DEFAULT_RATE),
+            "plan": plan,
+            "billing_cycle": billing_cycle,
+            "period_months": int(period_months),
+            "amount_usd": float(amount_usd),
+            "base_amount_uzs": int(base_amount_uzs),
+            "offset_uzs": int(offset_uzs),
+            "exact_amount_uzs": int(exact_amount_uzs),
+            "status": eff_status,
+            "stored_status": status,
+            "receipt_sha256": receipt_sha256 or "",
+            "receipt_tx_id": receipt_tx_id or "",
+            "matched_humo_tx_id": matched_humo_tx_id or "",
+            "payment_id": payment_id or "",
+            "ocr_extracted": meta.get("ocr_extracted"),
+            "ocr_evaluation": meta.get("ocr_evaluation"),
+            "ocr_model": meta.get("ocr_model") or "",
+            "ocr_status": meta.get("ocr_status") or "",
+            "last_ocr_rejection": meta.get("last_ocr_rejection"),
+            "approved_by": meta.get("approved_by") or "",
+            "admin_note": meta.get("admin_note") or "",
+            "created_at": created_at,
+            "expires_at": expires_at,
+            "updated_at": updated_at,
+        }
+
+    def _row_to_humo_tx(self, row: tuple) -> Dict[str, Any]:
+        tx_id, raw_hash, card_last4, amount_uzs, tx_timestamp, matched_intent_id, created_at, enc_meta = row
+        meta = _safe_decrypt(enc_meta, f"humo:{tx_id}".encode("ascii"))
+        return {
+            "tx_id": tx_id,
+            "raw_hash": raw_hash,
+            "card_last4": card_last4,
+            "amount_uzs": float(amount_uzs),
+            "tx_timestamp": float(tx_timestamp),
+            "matched_intent_id": matched_intent_id or "",
+            "source_app": meta.get("source_app") or "",
+            "tx_time_raw": meta.get("tx_time_raw") or "",
+            "source": meta.get("source") or "userbot",
+            "created_at": created_at,
+        }
+
+    def create_p2p_intent(
+        self,
+        email: str,
+        plan: str,
+        billing_cycle: str,
+        period_months: int,
+        amount_usd: float,
+        base_amount_uzs: int,
+        use_unique_offset: bool = True,
+        ttl_minutes: int = 30,
+        card_last4: str = "6751",
+        full_name: str = "",
+        lang: str = "en",
+        usd_uzs_rate: float = UZS_DEFAULT_RATE,
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        ts = float(now) if now is not None else time.time()
+        norm_email = normalize_email(email)
+        e_hash = blind_index_email(norm_email)
+        intent_id = f"p2p_{uuid.uuid4().hex[:12]}"
+        expires_at = ts + max(10, int(ttl_minutes)) * 60.0
+
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE p2p_payment_intents SET status = 'expired', updated_at = ? "
+                "WHERE status = 'pending' AND expires_at < ?;",
+                (ts, ts),
+            )
+            offset_uzs = 0
+            if use_unique_offset:
+                used = {
+                    int(r[0])
+                    for r in conn.execute(
+                        "SELECT exact_amount_uzs FROM p2p_payment_intents "
+                        "WHERE status IN ('pending', 'receipt_verified_awaiting_bank', 'manual_review') "
+                        "AND expires_at >= ?;",
+                        (ts - 600,),
+                    ).fetchall()
+                }
+                candidates = [c for c in range(100, 1000) if (int(base_amount_uzs) + c) not in used]
+                offset_uzs = random.choice(candidates) if candidates else random.randint(100, 999)
+
+            exact_amount_uzs = int(base_amount_uzs) + int(offset_uzs)
+            meta = {
+                "email": norm_email,
+                "full_name": (full_name or "").strip(),
+                "lang": lang or "en",
+                "card_last4": str(card_last4 or "6751")[-4:],
+                "usd_uzs_rate": float(usd_uzs_rate),
+            }
+            enc_meta = encrypt_json(meta, aad=f"p2p:{intent_id}".encode("ascii"))
+            conn.execute(
+                """
+                INSERT INTO p2p_payment_intents (
+                    intent_id, email_hash, plan, billing_cycle, period_months, amount_usd,
+                    base_amount_uzs, offset_uzs, exact_amount_uzs, status,
+                    created_at, expires_at, updated_at, encrypted_meta
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?);
+                """,
+                (
+                    intent_id, e_hash, plan, billing_cycle, int(period_months), float(amount_usd),
+                    int(base_amount_uzs), int(offset_uzs), exact_amount_uzs,
+                    ts, expires_at, ts, enc_meta,
+                ),
+            )
+        return self.get_p2p_intent(intent_id, now=ts)
+
+    def get_p2p_intent(self, intent_id: str, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        if not intent_id:
+            return None
+        ts = float(now) if now is not None else time.time()
+        with self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT intent_id, email_hash, plan, billing_cycle, period_months, amount_usd,
+                       base_amount_uzs, offset_uzs, exact_amount_uzs, status,
+                       receipt_sha256, receipt_tx_id, matched_humo_tx_id, payment_id,
+                       created_at, expires_at, updated_at, encrypted_meta
+                FROM p2p_payment_intents WHERE intent_id = ?;
+                """,
+                (intent_id,),
+            ).fetchone()
+            if not row:
+                return None
+            intent = self._row_to_p2p_intent(row, now=ts)
+            if intent["stored_status"] == "pending" and intent["status"] == "expired":
+                conn.execute(
+                    "UPDATE p2p_payment_intents SET status = 'expired', updated_at = ? WHERE intent_id = ?;",
+                    (ts, intent_id),
+                )
+                intent["stored_status"] = "expired"
+            return intent
+
+    def list_p2p_intents(self, status: str = "all", limit: int = 100) -> List[Dict[str, Any]]:
+        ts = time.time()
+        clauses = []
+        params: List[Any] = []
+        if status and status != "all":
+            clauses.append("status = ?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(500, int(limit))))
+        with self._conn() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT intent_id, email_hash, plan, billing_cycle, period_months, amount_usd,
+                       base_amount_uzs, offset_uzs, exact_amount_uzs, status,
+                       receipt_sha256, receipt_tx_id, matched_humo_tx_id, payment_id,
+                       created_at, expires_at, updated_at, encrypted_meta
+                FROM p2p_payment_intents {where}
+                ORDER BY created_at DESC LIMIT ?;
+                """,
+                params,
+            ).fetchall()
+        return [self._row_to_p2p_intent(r, now=ts) for r in rows]
+
+    def list_humo_incoming_txs(self, limit: int = 100) -> List[Dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT tx_id, raw_hash, card_last4, amount_uzs, tx_timestamp,
+                       matched_intent_id, created_at, encrypted_meta
+                FROM humo_incoming_txs
+                ORDER BY created_at DESC LIMIT ?;
+                """,
+                (max(1, min(500, int(limit))),),
+            ).fetchall()
+        return [self._row_to_humo_tx(r) for r in rows]
+
+    def is_duplicate_receipt(
+        self,
+        receipt_sha256: str,
+        receipt_tx_id: str = "",
+        exclude_intent_id: str = "",
+    ) -> Optional[str]:
+        """Return conflicting intent_id if this receipt hash or transaction_id was already used."""
+        clean_sha = (receipt_sha256 or "").strip().lower()
+        clean_tx = (receipt_tx_id or "").strip().upper()
+        with self._conn() as conn:
+            if clean_sha:
+                row = conn.execute(
+                    "SELECT intent_id FROM p2p_payment_intents "
+                    "WHERE LOWER(receipt_sha256) = ? AND intent_id != ? "
+                    "AND status IN ('receipt_verified_awaiting_bank', 'manual_review', 'paid') LIMIT 1;",
+                    (clean_sha, exclude_intent_id or ""),
+                ).fetchone()
+                if row:
+                    return str(row[0])
+            if clean_tx and len(clean_tx) >= 4:
+                row = conn.execute(
+                    "SELECT intent_id FROM p2p_payment_intents "
+                    "WHERE UPPER(receipt_tx_id) = ? AND intent_id != ? "
+                    "AND status IN ('receipt_verified_awaiting_bank', 'manual_review', 'paid') LIMIT 1;",
+                    (clean_tx, exclude_intent_id or ""),
+                ).fetchone()
+                if row:
+                    return str(row[0])
+        return None
+
+    def _update_p2p_intent_meta(self, intent_id: str, updates: Dict[str, Any], **column_updates):
+        ts = time.time()
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT encrypted_meta FROM p2p_payment_intents WHERE intent_id = ?;",
+                (intent_id,),
+            ).fetchone()
+            if not row:
+                return
+            meta = _safe_decrypt(row[0], f"p2p:{intent_id}".encode("ascii"))
+            meta.update(updates)
+            enc_meta = encrypt_json(meta, aad=f"p2p:{intent_id}".encode("ascii"))
+            set_cols = ["encrypted_meta = ?", "updated_at = ?"]
+            params: List[Any] = [enc_meta, ts]
+            for col, val in column_updates.items():
+                set_cols.append(f"{col} = ?")
+                params.append(val)
+            params.append(intent_id)
+            conn.execute(
+                f"UPDATE p2p_payment_intents SET {', '.join(set_cols)} WHERE intent_id = ?;",
+                params,
+            )
+
+    def finalize_p2p_intent_paid(
+        self,
+        intent_id: str,
+        matched_humo_tx_id: Optional[str] = None,
+        approved_by: str = "auto",
+        note: str = "",
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        """Idempotently mark a P2P intent paid, activate subscription, and log the payment."""
+        intent = self.get_p2p_intent(intent_id)
+        if not intent:
+            return None, None, None
+        if intent["stored_status"] == "paid":
+            return intent, None, None
+
+        paid_uzs = float(intent["exact_amount_uzs"])
+        if intent.get("ocr_evaluation") and intent["ocr_evaluation"].get("matched_amount_uzs"):
+            paid_uzs = float(intent["ocr_evaluation"]["matched_amount_uzs"])
+
+        ref_parts = [f"intent:{intent_id}"]
+        if matched_humo_tx_id:
+            ref_parts.append(f"humo:{matched_humo_tx_id}")
+        if intent.get("receipt_tx_id"):
+            ref_parts.append(f"check:{intent['receipt_tx_id']}")
+        reference = " ".join(ref_parts)
+
+        payment, sub = self.record_payment(
+            email=intent["email"],
+            plan=intent["plan"],
+            amount_usd=intent["amount_usd"],
+            currency="UZS",
+            amount_uzs=paid_uzs,
+            status="paid",
+            provider="humo_p2p",
+            period_months=intent["period_months"],
+            full_name=intent["full_name"],
+            reference=reference,
+            lang=intent["lang"],
+            activate_subscription=True,
+        )
+
+        self._update_p2p_intent_meta(
+            intent_id,
+            {"approved_by": approved_by, "admin_note": note},
+            status="paid",
+            payment_id=payment["payment_id"],
+            matched_humo_tx_id=matched_humo_tx_id or intent.get("matched_humo_tx_id") or None,
+        )
+        if matched_humo_tx_id:
+            with self._conn() as conn:
+                conn.execute(
+                    "UPDATE humo_incoming_txs SET matched_intent_id = ? WHERE tx_id = ?;",
+                    (intent_id, matched_humo_tx_id),
+                )
+        return self.get_p2p_intent(intent_id), payment, sub
+
+    def attach_receipt_ocr_to_intent(
+        self,
+        intent_id: str,
+        receipt_sha256: str,
+        ocr_result: Dict[str, Any],
+        evaluation: Dict[str, Any],
+        card_last4: str = "6751",
+    ) -> Dict[str, Any]:
+        """Store Gemini OCR result on an intent and auto-reconcile against unmatched Humo deposits."""
+        intent = self.get_p2p_intent(intent_id)
+        if not intent:
+            return {"status": "not_found", "auto_activated": False, "intent": None}
+        if intent["stored_status"] == "paid":
+            return {"status": "paid", "auto_activated": False, "intent": intent}
+
+        ext = (ocr_result or {}).get("extracted") or {}
+        receipt_tx_id = str(ext.get("transaction_id") or "").strip()[:80]
+
+        if evaluation.get("passed"):
+            matched_amt = float(evaluation.get("matched_amount_uzs") or intent["exact_amount_uzs"])
+            self._update_p2p_intent_meta(
+                intent_id,
+                {
+                    "ocr_extracted": ext,
+                    "ocr_evaluation": evaluation,
+                    "ocr_model": ocr_result.get("model") or "",
+                    "ocr_status": ocr_result.get("ocr_status") or "ok",
+                    "last_ocr_rejection": None,
+                },
+                receipt_sha256=receipt_sha256,
+                receipt_tx_id=receipt_tx_id or None,
+                status="receipt_verified_awaiting_bank",
+            )
+            # Check if an unmatched @HUMOcardbot credit already arrived
+            now = time.time()
+            matched_tx_id = None
+            with self._conn() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT tx_id, amount_uzs, card_last4 FROM humo_incoming_txs
+                    WHERE matched_intent_id IS NULL
+                      AND created_at >= ?
+                    ORDER BY created_at DESC;
+                    """,
+                    (float(intent["created_at"]) - 300.0,),
+                ).fetchall()
+                for tx_id, tx_amt, tx_last4 in rows:
+                    if tx_last4 and card_last4 and tx_last4 != card_last4:
+                        continue
+                    if abs(float(tx_amt) - matched_amt) <= 1.0:
+                        matched_tx_id = tx_id
+                        break
+
+            if matched_tx_id:
+                upd_intent, payment, sub = self.finalize_p2p_intent_paid(
+                    intent_id,
+                    matched_humo_tx_id=matched_tx_id,
+                    approved_by="gemini_ocr+humo_bot",
+                )
+                return {
+                    "status": "paid",
+                    "auto_activated": True,
+                    "intent": upd_intent,
+                    "payment": payment,
+                    "subscription": sub,
+                }
+            return {
+                "status": "receipt_verified_awaiting_bank",
+                "auto_activated": False,
+                "intent": self.get_p2p_intent(intent_id),
+            }
+
+        if not (ocr_result or {}).get("available"):
+            self._update_p2p_intent_meta(
+                intent_id,
+                {
+                    "ocr_evaluation": evaluation,
+                    "ocr_status": ocr_result.get("ocr_status") or "manual_review",
+                    "last_ocr_rejection": None,
+                },
+                receipt_sha256=receipt_sha256,
+                status="manual_review",
+            )
+            return {
+                "status": "manual_review",
+                "auto_activated": False,
+                "reasons": evaluation.get("reasons") or [],
+                "intent": self.get_p2p_intent(intent_id),
+            }
+
+        # OCR ran and rejected the uploaded image — keep intent pending so user can re-upload
+        self._update_p2p_intent_meta(
+            intent_id,
+            {
+                "ocr_extracted": ext,
+                "ocr_evaluation": evaluation,
+                "ocr_model": ocr_result.get("model") or "",
+                "ocr_status": "rejected",
+                "last_ocr_rejection": evaluation.get("reasons") or [],
+            },
+        )
+        return {
+            "status": "rejected_receipt",
+            "auto_activated": False,
+            "reasons": evaluation.get("reasons") or ["Receipt verification failed."],
+            "intent": self.get_p2p_intent(intent_id),
+        }
+
+    def ingest_humo_credit(self, parsed: Dict[str, Any], source: str = "userbot") -> Dict[str, Any]:
+        """Deduplicate and store an incoming @HUMOcardbot credit, then auto-match active intents."""
+        ts = time.time()
+        raw_hash = str(parsed.get("raw_hash") or "").strip()
+        if not raw_hash:
+            return {"duplicate": False, "matched": False, "error": "Missing raw_hash."}
+
+        with self._conn() as conn:
+            existing = conn.execute(
+                """
+                SELECT tx_id, raw_hash, card_last4, amount_uzs, tx_timestamp,
+                       matched_intent_id, created_at, encrypted_meta
+                FROM humo_incoming_txs WHERE raw_hash = ?;
+                """,
+                (raw_hash,),
+            ).fetchone()
+            if existing:
+                return {"duplicate": True, "tx": self._row_to_humo_tx(existing), "matched": False}
+
+            tx_id = f"humo_{uuid.uuid4().hex[:12]}"
+            meta = {
+                "source_app": parsed.get("source_app") or "",
+                "tx_time_raw": parsed.get("tx_time_raw") or "",
+                "source": source,
+            }
+            enc_meta = encrypt_json(meta, aad=f"humo:{tx_id}".encode("ascii"))
+            conn.execute(
+                """
+                INSERT INTO humo_incoming_txs (
+                    tx_id, raw_hash, card_last4, amount_uzs, tx_timestamp,
+                    matched_intent_id, created_at, encrypted_meta
+                ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?);
+                """,
+                (
+                    tx_id,
+                    raw_hash,
+                    str(parsed.get("card_last4") or "6751")[-4:],
+                    float(parsed.get("amount_uzs") or 0.0),
+                    float(parsed.get("tx_timestamp") or ts),
+                    ts,
+                    enc_meta,
+                ),
+            )
+            tx_row = conn.execute(
+                """
+                SELECT tx_id, raw_hash, card_last4, amount_uzs, tx_timestamp,
+                       matched_intent_id, created_at, encrypted_meta
+                FROM humo_incoming_txs WHERE tx_id = ?;
+                """,
+                (tx_id,),
+            ).fetchone()
+        tx_obj = self._row_to_humo_tx(tx_row)
+
+        # Match active intents
+        amt = float(tx_obj["amount_uzs"])
+        active_intents = []
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT intent_id, email_hash, plan, billing_cycle, period_months, amount_usd,
+                       base_amount_uzs, offset_uzs, exact_amount_uzs, status,
+                       receipt_sha256, receipt_tx_id, matched_humo_tx_id, payment_id,
+                       created_at, expires_at, updated_at, encrypted_meta
+                FROM p2p_payment_intents
+                WHERE status IN ('pending', 'receipt_verified_awaiting_bank', 'manual_review')
+                  AND expires_at >= ?
+                ORDER BY created_at DESC;
+                """,
+                (ts - 600.0,),
+            ).fetchall()
+            active_intents = [self._row_to_p2p_intent(r, now=ts) for r in rows]
+
+        matched_intent_id = None
+        # Priority 1: Exact unique-offset amount match
+        for it in active_intents:
+            if abs(float(it["exact_amount_uzs"]) - amt) <= 1.0:
+                matched_intent_id = it["intent_id"]
+                break
+        # Priority 2: Receipt-verified intent matching either base or OCR-matched amount
+        if not matched_intent_id:
+            for it in active_intents:
+                if it["stored_status"] == "receipt_verified_awaiting_bank":
+                    ocr_eval = it.get("ocr_evaluation") or {}
+                    target = float(ocr_eval.get("matched_amount_uzs") or it["base_amount_uzs"])
+                    if abs(target - amt) <= 1.0:
+                        matched_intent_id = it["intent_id"]
+                        break
+
+        if matched_intent_id:
+            upd_intent, payment, sub = self.finalize_p2p_intent_paid(
+                matched_intent_id,
+                matched_humo_tx_id=tx_id,
+                approved_by=f"humo_{source}",
+            )
+            tx_obj["matched_intent_id"] = matched_intent_id
+            return {
+                "duplicate": False,
+                "tx": tx_obj,
+                "matched": True,
+                "intent": upd_intent,
+                "payment": payment,
+                "subscription": sub,
+            }
+
+        return {"duplicate": False, "tx": tx_obj, "matched": False}
+
+    def reject_p2p_intent(self, intent_id: str, reason: str = "", rejected_by: str = "admin") -> Optional[Dict[str, Any]]:
+        intent = self.get_p2p_intent(intent_id)
+        if not intent:
+            return None
+        if intent["stored_status"] == "paid":
+            return intent
+        self._update_p2p_intent_meta(
+            intent_id,
+            {"admin_note": reason or "Rejected", "approved_by": rejected_by},
+            status="rejected",
+        )
+        return self.get_p2p_intent(intent_id)
 
 
 growth_store = GrowthStore()
