@@ -2057,6 +2057,47 @@ def test_p2p_humo_payments_and_gemini_ocr():
     assert growth_store.get_subscription(email4)["status"] == "active"
     assert growth_store.get_subscription(email4)["plan"] == "business"
 
+    # 8. Uploading a payment check photo directly to @auto_bibot runs Gemini OCR + cross-checks Humo ledger
+    tg_check_png = b"\x89PNG\r\n\x1a\n" + b"2" * 64 + uuid.uuid4().bytes
+    mock_5k_ocr = {
+        "available": True,
+        "ocr_status": "ok",
+        "model": "gemini-3.5-flash-lite",
+        "extracted": {
+            "is_payment_receipt": True,
+            "status": "success",
+            "amount_uzs": 5000.0,
+            "currency": "UZS",
+            "recipient_card_last4": cfg["card_last4"],
+            "payment_app": "Paynet",
+            "transaction_id": f"PN-{uuid.uuid4().hex[:8].upper()}",
+            "confidence": 0.97,
+            "tampering_detected": False,
+            "tampering_notes": "",
+        },
+    }
+    wh5_payload = json.dumps({
+        "text": f"🎉 To'ldirish\n➕ 5.000,00 UZS\n📍 PAYNET P2P {uuid.uuid4().hex[:6]}\n💳 HUMOCARD *{cfg['card_last4']}\n🕓 16:51 22.12.2026",
+    }).encode("utf-8")
+    sig5 = hmac.new(cfg["webhook_secret"].encode("utf-8"), wh5_payload, hashlib.sha256).hexdigest()
+    assert client.post("/api/payments/p2p/humo-webhook", data=wh5_payload, content_type="application/json", headers={"X-P2P-Signature": f"sha256={sig5}"}).status_code == 200
+
+    with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "123456789:AABBCCDDEEFFGGHHIIJJKKLLMMNNOOPPQQR"}):
+        with patch("telegram_client.download_telegram_file", return_value=(io.BytesIO(tg_check_png), "receipt.png")), \
+             patch("web_app.verify_receipt_with_gemini", return_value=mock_5k_ocr), \
+             patch("telegram_client.send_telegram_message"):
+            tg_photo_res = client.post("/api/telegram/webhook", json={
+                "message": {
+                    "chat": {"id": 5995416710, "type": "private", "first_name": "Shuhrat"},
+                    "photo": [{"file_id": "small_1"}, {"file_id": "big_2"}],
+                }
+            })
+    assert tg_photo_res.status_code == 200
+    tg_photo_json = tg_photo_res.get_json()
+    assert tg_photo_json["handled"] == "tg_receipt_checked"
+    assert abs(tg_photo_json["ocr_amount_uzs"] - 5000.0) < 0.01
+    assert tg_photo_json["humo_matched_tx"].startswith("humo_")
+
     print("[PASS] test_p2p_humo_payments_and_gemini_ocr (Humo parser, unique offset, HMAC webhook, Gemini OCR, anti-replay & Telegram approve)")
 
 

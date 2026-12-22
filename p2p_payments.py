@@ -409,15 +409,19 @@ def verify_receipt_with_gemini(
             "reason": "google-genai SDK is not installed; receipt queued for manual admin review.",
         }
 
+    expect_hint = (
+        f"expected payment is either {int(round(expected_exact_uzs))} UZS or {int(round(expected_base_uzs))} UZS "
+        f"to HUMO card ending in *{expected_card_last4}."
+        if expected_exact_uzs > 0 or expected_base_uzs > 0
+        else f"recipient HUMO card may end in *{expected_card_last4} (report whatever digits are visible)."
+    )
     prompt = (
         "You are a strict financial receipt OCR verifier for Uzbekistan card-to-card (P2P) payments.\n"
         "Inspect the attached image or PDF receipt carefully — it may come from any payment app or bank "
-        "(e.g., Payme, Click, Hamkorbank, TBC, Anorbank, Kapitalbank, Ipak Yuli, Apelsin, Xazna, etc.) "
+        "(e.g., Payme, Click, Hamkorbank, Paynet, TBC, Anorbank, Kapitalbank, Ipak Yuli, Apelsin, Xazna, etc.) "
         "in Uzbek (Latin/Cyrillic), Russian, or English.\n"
         "Extract ONLY facts visibly printed on the receipt. Never guess missing digits.\n"
-        f"Context for verification (do NOT copy blindly if the receipt shows something different): "
-        f"expected payment is either {int(round(expected_exact_uzs))} UZS or {int(round(expected_base_uzs))} UZS "
-        f"to HUMO card ending in *{expected_card_last4}.\n"
+        f"Context (do NOT copy blindly if the receipt shows different values): {expect_hint}\n"
         "Set tampering_detected=true if the image looks digitally edited, has mismatched fonts/alignments on numbers, "
         "looks like a fake overlay, or is not a real payment receipt."
     )

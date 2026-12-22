@@ -2705,8 +2705,148 @@ def telegram_webhook():
 
     webapp_base = get_webapp_base_url()
 
-    # 1. Spreadsheet file directly dropped into Telegram chat -> instant BI + Mini App button!
+    # 1. Payment receipt photo or PNG/JPG/WEBP/PDF document sent to @auto_bibot -> Gemini OCR + Humo ledger cross-check
+    receipt_file_id = None
+    receipt_ext = ""
+    photos = msg.get("photo")
     doc = msg.get("document")
+    if isinstance(photos, list) and photos:
+        best_photo = photos[-1] if isinstance(photos[-1], dict) else None
+        if best_photo and best_photo.get("file_id"):
+            receipt_file_id = best_photo["file_id"]
+            receipt_ext = ".jpg"
+    elif isinstance(doc, dict) and doc.get("file_id"):
+        doc_name = (doc.get("file_name") or "").strip()
+        receipt_ext = os.path.splitext(doc_name)[1].lower()
+        if receipt_ext in (".png", ".jpg", ".jpeg", ".webp", ".pdf"):
+            receipt_file_id = doc["file_id"]
+
+    if receipt_file_id:
+        if ctype != "private":
+            return jsonify({"ok": True, "ignored": "group_receipt"})
+        try:
+            buf, _ = download_telegram_file(receipt_file_id, token)
+            raw_bytes = buf.read(_RECEIPT_MAX_BYTES + 1)
+            if len(raw_bytes) > _RECEIPT_MAX_BYTES:
+                send_telegram_message("⚠️ Receipt file must be 10 MB or smaller.", str(chat_id), token)
+                return jsonify({"ok": True, "handled": "tg_receipt_too_large"})
+            mime_type = _detect_receipt_mime(raw_bytes)
+            if not mime_type or mime_type not in _RECEIPT_ALLOWED_MIMES:
+                send_telegram_message("⚠️ Unsupported receipt format. Please send PNG, JPG, WEBP, or PDF.", str(chat_id), token)
+                return jsonify({"ok": True, "handled": "tg_receipt_bad_mime"})
+
+            cfg = get_p2p_config()
+            receipt_sha = hashlib.sha256(raw_bytes).hexdigest()
+
+            # Check if caption mentions a specific intent_id (e.g. p2p_abc123...)
+            m_intent = re.search(r"\b(p2p_[a-f0-9]{8,24})\b", text, re.IGNORECASE)
+            target_intent = growth_store.get_p2p_intent(m_intent.group(1).lower()) if m_intent else None
+
+            exp_exact = target_intent["exact_amount_uzs"] if target_intent else 0.0
+            exp_base = target_intent["base_amount_uzs"] if target_intent else 0.0
+            ocr_res = verify_receipt_with_gemini(
+                raw_bytes,
+                mime_type=mime_type,
+                expected_exact_uzs=exp_exact,
+                expected_base_uzs=exp_base,
+                expected_card_last4=cfg["card_last4"],
+            )
+            ext = (ocr_res or {}).get("extracted") or {}
+            ocr_amt = float(ext.get("amount_uzs") or 0.0)
+            ocr_app = str(ext.get("payment_app") or "Unknown app")
+            ocr_card = str(ext.get("recipient_card_last4") or "")
+            ocr_status = str(ext.get("status") or "unknown")
+            ocr_tx_id = str(ext.get("transaction_id") or "")
+            ocr_conf = float(ext.get("confidence") or 0.0)
+            tampered = bool(ext.get("tampering_detected"))
+            model_used = ocr_res.get("model") or cfg["gemini_ocr_model"]
+
+            # If no intent ID in caption, auto-search active intents matching OCR amount
+            if not target_intent and ocr_amt > 0 and ext.get("is_payment_receipt") and not tampered:
+                for candidate in growth_store.list_p2p_intents(status="pending", limit=50):
+                    if abs(candidate["exact_amount_uzs"] - ocr_amt) <= 50.0 or abs(candidate["base_amount_uzs"] - ocr_amt) <= 50.0:
+                        target_intent = candidate
+                        break
+
+            # Cross-check against recent @HUMOcardbot deposits
+            humo_match = None
+            if ocr_amt > 0:
+                for tx in growth_store.list_humo_incoming_txs(limit=50):
+                    if abs(float(tx.get("amount_uzs") or 0.0) - ocr_amt) <= 50.0:
+                        if not tx.get("card_last4") or not cfg["card_last4"] or tx["card_last4"] == cfg["card_last4"]:
+                            humo_match = tx
+                            break
+
+            if target_intent:
+                dup_id = growth_store.is_duplicate_receipt(receipt_sha, receipt_tx_id=ocr_tx_id, exclude_intent_id=target_intent["intent_id"])
+                if dup_id:
+                    send_telegram_message("⚠️ This payment check was already submitted for another intent.", str(chat_id), token)
+                    return jsonify({"ok": True, "handled": "tg_receipt_duplicate"})
+                eval_res = evaluate_receipt_against_intent(ocr_res, target_intent, expected_card_last4=cfg["card_last4"])
+                outcome = growth_store.attach_receipt_ocr_to_intent(
+                    intent_id=target_intent["intent_id"],
+                    receipt_sha256=receipt_sha,
+                    ocr_result=ocr_res,
+                    evaluation=eval_res,
+                    card_last4=cfg["card_last4"],
+                )
+                upd_it = outcome.get("intent") or target_intent
+                if outcome.get("auto_activated") and outcome.get("payment"):
+                    _trigger_p2p_paid_notifications(upd_it, outcome["payment"], outcome.get("subscription"), notify_telegram=False)
+                    send_telegram_message(
+                        f"✅ <b>Check Verified &amp; Plan Activated!</b>\n"
+                        f"• App: <b>{ocr_app}</b> · <b>{int(round(ocr_amt)):,} UZS</b> ({ocr_conf:.0%})\n"
+                        f"• Plan: <b>{upd_it['plan'].upper()}</b> → <code>{upd_it['email']}</code>\n"
+                        f"• Brevo receipt email sent.",
+                        str(chat_id),
+                        token,
+                    )
+                    return jsonify({"ok": True, "handled": "tg_receipt_activated", "intent_id": upd_it["intent_id"]})
+                elif outcome.get("status") in ("receipt_verified_awaiting_bank", "manual_review"):
+                    _notify_admin_telegram_p2p(upd_it, ocr_result=ocr_res, evaluation=eval_res)
+                    send_telegram_message(
+                        f"🧾 <b>Check Verified ({ocr_app} · {int(round(ocr_amt)):,} UZS)</b>\n"
+                        f"Linked to intent <code>{upd_it['intent_id']}</code>. Waiting for Humo deposit / admin approval.",
+                        str(chat_id),
+                        token,
+                    )
+                    return jsonify({"ok": True, "handled": "tg_receipt_linked", "intent_id": upd_it["intent_id"]})
+
+            # Standalone check verification report (e.g. test transfer or unlinked receipt)
+            if not ocr_res.get("available"):
+                send_telegram_message(f"⚠️ Receipt OCR unavailable: {ocr_res.get('reason')}", str(chat_id), token)
+                return jsonify({"ok": True, "handled": "tg_receipt_ocr_unavailable"})
+
+            card_line = f"*{ocr_card}" if ocr_card else "masked/not shown"
+            tamper_line = f"⚠️ Flagged ({ext.get('tampering_notes') or 'suspect'})" if tampered else "Clean"
+            humo_line = (
+                f"✅ Matched incoming deposit <code>{humo_match['tx_id']}</code> ({int(round(humo_match['amount_uzs'])):,} UZS · {humo_match.get('source_app') or 'HUMO'})"
+                if humo_match
+                else "⏳ No matching unmatched deposit in @HUMOcardbot ledger yet"
+            )
+            send_telegram_message(
+                f"🧾 <b>Gemini OCR Check Result</b> (<code>{model_used}</code>)\n"
+                f"• Receipt detected: <b>{'Yes' if ext.get('is_payment_receipt') else 'No'}</b> ({ocr_status})\n"
+                f"• App: <b>{ocr_app}</b>\n"
+                f"• Amount: <b>{int(round(ocr_amt)):,} UZS</b> {ext.get('currency') or ''}\n"
+                f"• To card: <b>{card_line}</b> (expected *{cfg['card_last4']})\n"
+                f"• Tx ID: <code>{ocr_tx_id or '—'}</code>\n"
+                f"• Confidence: <b>{ocr_conf:.0%}</b> · Integrity: <b>{tamper_line}</b>\n"
+                f"• Ledger match: {humo_line}",
+                str(chat_id),
+                token,
+            )
+            return jsonify({
+                "ok": True,
+                "handled": "tg_receipt_checked",
+                "ocr_amount_uzs": ocr_amt,
+                "humo_matched_tx": humo_match["tx_id"] if humo_match else "",
+            })
+        except Exception as exc:
+            send_telegram_message(f"⚠️ Could not inspect receipt: {exc}", str(chat_id), token)
+            return jsonify({"ok": True, "handled": "tg_receipt_error"})
+
+    # 2. Spreadsheet file directly dropped into Telegram chat -> instant BI + Mini App button!
     if isinstance(doc, dict) and doc.get("file_id"):
         doc_name = (doc.get("file_name") or "telegram_sheet.xlsx").strip()
         ext = os.path.splitext(doc_name)[1].lower()
