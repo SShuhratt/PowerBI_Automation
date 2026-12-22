@@ -18,6 +18,7 @@ from typing import Optional
 import functools
 import pandas as pd
 from flask import Flask, request, jsonify, render_template, send_file, send_from_directory, make_response, redirect, url_for
+from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 import re
@@ -43,6 +44,8 @@ from pbip_generator import generate_pbip_artifacts
 from google_sheets import fetch_google_sheets_csv, extract_google_sheets_csv_url
 from sql_connector import fetch_readonly_sql_df
 from i18n_translations import (
+    ERROR_PAGES,
+    ERROR_UI,
     LEGAL_DOCUMENTS,
     LEGAL_UI,
     SUPPORTED_LANGS,
@@ -3179,6 +3182,100 @@ def admin_send_test_email():
 def admin_run_reminders_now():
     summary = process_renewal_reminders()
     return jsonify(sanitize_for_json({"success": True, "result": summary}))
+
+
+def _wants_json_error() -> bool:
+    """Return True for API endpoints or clients that explicitly prefer JSON over HTML."""
+    if request.path.startswith("/api/"):
+        return True
+    best = request.accept_mimetypes.best_match(["application/json", "text/html"])
+    return (
+        best == "application/json"
+        and request.accept_mimetypes[best] > request.accept_mimetypes["text/html"]
+    )
+
+
+def _render_error_response(status_code: int, error_message: Optional[str] = None):
+    """Render a branded trilingual HTML error page for browsers or JSON for API clients."""
+    spec = ERROR_PAGES.get(status_code) or ERROR_PAGES[500]
+    try:
+        lang = resolve_lang(request)
+    except Exception:
+        lang = "en"
+    try:
+        theme = resolve_theme(request)
+    except Exception:
+        theme = "dark"
+
+    err_copy = spec.get(lang) or spec["en"]
+    if _wants_json_error():
+        return jsonify({
+            "success": False,
+            "error": error_message or err_copy["title"],
+            "status_code": status_code,
+        }), status_code
+
+    raw_path = (request.path or "/")[:96]
+    safe_path = "/" + raw_path.lstrip("/") if raw_path.startswith("//") else (raw_path if raw_path.startswith("/") else f"/{raw_path}")
+    html = render_template(
+        "error.html",
+        status_code=status_code,
+        err_copy=err_copy,
+        err_tone=spec["tone"],
+        err_icon=spec["icon"],
+        error_ui=ERROR_UI.get(lang, ERROR_UI["en"]),
+        legal_ui=LEGAL_UI.get(lang, LEGAL_UI["en"]),
+        lang=lang,
+        theme=theme,
+        supported_langs=SUPPORTED_LANGS,
+        safe_path=safe_path,
+    )
+    res = make_response(html, status_code)
+    try:
+        return _apply_ui_pref_cookies(res)
+    except Exception:
+        return res
+
+
+@app.errorhandler(400)
+def handle_bad_request(err):
+    desc = err.description if isinstance(err, HTTPException) else None
+    return _render_error_response(400, error_message=desc)
+
+
+@app.errorhandler(403)
+def handle_forbidden(err):
+    desc = err.description if isinstance(err, HTTPException) else None
+    return _render_error_response(403, error_message=desc)
+
+
+@app.errorhandler(404)
+def handle_not_found(err):
+    desc = err.description if isinstance(err, HTTPException) else None
+    return _render_error_response(404, error_message=desc)
+
+
+@app.errorhandler(413)
+def handle_payload_too_large(err):
+    return _render_error_response(413, error_message="File exceeds the 32 MB upload limit.")
+
+
+@app.errorhandler(429)
+def handle_too_many_requests(err):
+    desc = err.description if isinstance(err, HTTPException) else None
+    return _render_error_response(429, error_message=desc)
+
+
+@app.errorhandler(500)
+def handle_internal_server_error(err):
+    app.logger.exception("Unhandled server error on %s", request.path)
+    return _render_error_response(500, error_message=None)
+
+
+@app.errorhandler(503)
+def handle_service_unavailable(err):
+    desc = err.description if isinstance(err, HTTPException) else None
+    return _render_error_response(503, error_message=desc)
 
 
 @app.after_request

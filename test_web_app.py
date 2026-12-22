@@ -1798,6 +1798,74 @@ def test_realtime_events_and_exit_intent_trial():
     print("[PASS] test_realtime_events_and_exit_intent_trial (Telemetry, exit-intent dialog, 30d no-card trial & 1-time guard)")
 
 
+def test_custom_error_pages_and_api_json_errors():
+    """Verify branded trilingual HTML error pages for browsers and JSON errors for /api/*."""
+    from web_app import _render_error_response
+    from i18n_translations import ERROR_PAGES
+
+    client = app.test_client()
+
+    # 1. Browser 404 in EN / RU / UZ
+    res_en = client.get("/this-route-does-not-exist-xyz")
+    assert res_en.status_code == 404
+    assert "text/html" in res_en.content_type
+    html_en = res_en.data.decode("utf-8")
+    assert "AutoBI" in html_en
+    assert "404" in html_en
+    assert "This page doesn&#39;t exist" in html_en or "This page doesn't exist" in html_en
+    assert "error-code-display" in html_en
+
+    res_ru = client.get("/this-route-does-not-exist-xyz?lang=ru")
+    assert res_ru.status_code == 404
+    html_ru = res_ru.data.decode("utf-8")
+    assert "Такой страницы не существует" in html_ru
+
+    res_uz = client.get("/this-route-does-not-exist-xyz?lang=uz")
+    assert res_uz.status_code == 404
+    html_uz = res_uz.data.decode("utf-8")
+    assert "Bu sahifa mavjud emas" in html_uz
+    assert "Sahifa topilmadi" in html_uz
+
+    # 2. API 404 stays strict JSON
+    api_404 = client.get("/api/nonexistent-endpoint-xyz")
+    assert api_404.status_code == 404
+    assert "application/json" in api_404.content_type
+    api_json = api_404.get_json()
+    assert api_json["success"] is False
+    assert api_json["status_code"] == 404
+
+    # 3. JSON-preferring Accept header stays JSON even on non-/api/ path
+    accept_json = client.get("/this-route-does-not-exist-xyz", headers={"Accept": "application/json"})
+    assert accept_json.status_code == 404
+    assert "application/json" in accept_json.content_type
+    assert accept_json.get_json()["success"] is False
+
+    # 4. All supported HTTP error codes render cleanly in EN / RU / UZ without leaks or Title Case
+    allowed_uz_proper = {"AutoBI", "Studio", "Studio’ga", "Studio’ni", "Power", "BI", "MB", "ETL", "CSV", "SQL", "HTTP"}
+    for code in (400, 403, 404, 413, 429, 500, 503):
+        for lang in ("en", "ru", "uz"):
+            with app.test_request_context(f"/check-error-{code}?lang={lang}", headers={"Accept": "text/html"}):
+                resp = _render_error_response(code)
+            assert resp.status_code == code
+            body = resp.get_data(as_text=True)
+            assert str(code) in body
+            assert "AutoBI" in body
+            assert "support@autobi.uz" in body
+            assert "Traceback" not in body
+            assert "uzum" not in body.lower()
+
+        # Verify Uzbek Sentence Case on badge and title
+        uz_copy = ERROR_PAGES[code]["uz"]
+        for field in ("badge", "title"):
+            words = uz_copy[field].replace("’", "’").split()
+            for w in words[1:]:
+                clean_w = w.strip(".,:;!?()«»\"'")
+                if clean_w and clean_w not in allowed_uz_proper and not clean_w.startswith("AutoBI"):
+                    assert not clean_w[0].isupper(), f"Unexpected Title Case in Uzbek {code}.{field}: '{clean_w}'"
+
+    print("[PASS] test_custom_error_pages_and_api_json_errors (400/403/404/413/429/500/503 EN/RU/UZ HTML & API JSON)")
+
+
 if __name__ == "__main__":
     test_auth_flow()
     test_index_route()
@@ -1816,6 +1884,7 @@ if __name__ == "__main__":
     test_admin_dashboard_rbac_and_analytics()
     test_payments_and_email_notifications()
     test_realtime_events_and_exit_intent_trial()
+    test_custom_error_pages_and_api_json_errors()
     test_api_sample()
     test_api_upload_csv()
     test_session_persistence()
