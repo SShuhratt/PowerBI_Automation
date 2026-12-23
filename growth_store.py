@@ -183,6 +183,14 @@ class GrowthStore:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_humo_match ON humo_incoming_txs(card_last4, matched_intent_id, amount_uzs);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_humo_created ON humo_incoming_txs(created_at DESC);")
 
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS trial_claims (
+                    canonical_hash TEXT PRIMARY KEY,
+                    email_hash TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+            """)
+
     # ------------------------------------------------------------------
     # Subscriptions & Free Trial
     # ------------------------------------------------------------------
@@ -301,12 +309,25 @@ class GrowthStore:
         if not norm_email:
             return False, {"error": "Email is required to activate the free trial."}
         e_hash = blind_index_email(norm_email)
+        try:
+            from p2p_payments import canonical_trial_email
+            canon_email = canonical_trial_email(norm_email)
+        except Exception:
+            canon_email = norm_email
+        canon_hash = blind_index_email(canon_email)
         chosen_plan = plan if plan in ("pro", "business") else "pro"
         now = time.time()
         period_end = now + (max(1, int(days)) * 86400.0)
 
         with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE;")
+            claimed = conn.execute(
+                "SELECT 1 FROM trial_claims WHERE canonical_hash = ?;",
+                (canon_hash,),
+            ).fetchone()
+            if claimed:
+                conn.execute("ROLLBACK;")
+                return False, {"error": "A free trial has already been claimed for this email address."}
             row = conn.execute(
                 """
                 SELECT email_hash, plan, status, billing_cycle, no_card_required, auto_renew,
@@ -364,6 +385,10 @@ class GrowthStore:
                     """,
                     (e_hash, chosen_plan, now, period_end, now, enc_meta),
                 )
+            conn.execute(
+                "INSERT INTO trial_claims (canonical_hash, email_hash, created_at) VALUES (?, ?, ?);",
+                (canon_hash, e_hash, now),
+            )
             conn.execute("COMMIT;")
 
         return True, self.get_subscription(norm_email, now=now)
@@ -1287,6 +1312,19 @@ class GrowthStore:
                 "WHERE status = 'pending' AND expires_at < ?;",
                 (ts, ts),
             )
+            # Cap pending intents per user (keep at most 1 prior pending intent so offset pool cannot be exhausted)
+            prior_pending = conn.execute(
+                "SELECT intent_id FROM p2p_payment_intents "
+                "WHERE email_hash = ? AND status = 'pending' "
+                "ORDER BY created_at DESC;",
+                (e_hash,),
+            ).fetchall()
+            if len(prior_pending) >= 2:
+                for (old_id,) in prior_pending[1:]:
+                    conn.execute(
+                        "UPDATE p2p_payment_intents SET status = 'expired', updated_at = ? WHERE intent_id = ?;",
+                        (ts, old_id),
+                    )
             offset_uzs = 0
             if use_unique_offset:
                 used = {
@@ -1455,12 +1493,49 @@ class GrowthStore:
         approved_by: str = "auto",
         note: str = "",
     ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
-        """Idempotently mark a P2P intent paid, activate subscription, and log the payment."""
+        """Atomically claim deposit (if given), mark intent paid, activate subscription, and log payment."""
+        ts = time.time()
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            row = conn.execute(
+                "SELECT status, encrypted_meta, matched_humo_tx_id FROM p2p_payment_intents WHERE intent_id = ?;",
+                (intent_id,),
+            ).fetchone()
+            if not row:
+                conn.execute("ROLLBACK;")
+                return None, None, None
+            cur_status, cur_enc_meta, cur_humo_tx = row
+            if cur_status == "paid":
+                conn.execute("ROLLBACK;")
+                return self.get_p2p_intent(intent_id), None, None
+
+            if matched_humo_tx_id:
+                claim_cur = conn.execute(
+                    "UPDATE humo_incoming_txs SET matched_intent_id = ? "
+                    "WHERE tx_id = ? AND (matched_intent_id IS NULL OR matched_intent_id = '');",
+                    (intent_id, matched_humo_tx_id),
+                )
+                if (claim_cur.rowcount or 0) != 1:
+                    conn.execute("ROLLBACK;")
+                    return self.get_p2p_intent(intent_id), None, None
+
+            meta = _safe_decrypt(cur_enc_meta, f"p2p:{intent_id}".encode("ascii"))
+            meta["approved_by"] = approved_by
+            meta["admin_note"] = note
+            new_enc_meta = encrypt_json(meta, aad=f"p2p:{intent_id}".encode("ascii"))
+            upd_cur = conn.execute(
+                "UPDATE p2p_payment_intents SET status = 'paid', matched_humo_tx_id = ?, updated_at = ?, encrypted_meta = ? "
+                "WHERE intent_id = ? AND status != 'paid';",
+                (matched_humo_tx_id or cur_humo_tx or None, ts, new_enc_meta, intent_id),
+            )
+            if (upd_cur.rowcount or 0) != 1:
+                conn.execute("ROLLBACK;")
+                return self.get_p2p_intent(intent_id), None, None
+            conn.execute("COMMIT;")
+
         intent = self.get_p2p_intent(intent_id)
         if not intent:
             return None, None, None
-        if intent["stored_status"] == "paid":
-            return intent, None, None
 
         paid_uzs = float(intent["exact_amount_uzs"])
         if intent.get("ocr_evaluation") and intent["ocr_evaluation"].get("matched_amount_uzs"):
@@ -1485,36 +1560,38 @@ class GrowthStore:
                 "credit_uzs": intent.get("credit_uzs", 0),
             }
 
-        payment, sub = self.record_payment(
-            email=intent["email"],
-            plan=intent["plan"],
-            amount_usd=intent["amount_usd"],
-            currency="UZS",
-            amount_uzs=paid_uzs,
-            status="paid",
-            provider="humo_p2p",
-            period_months=intent["period_months"],
-            full_name=intent["full_name"],
-            reference=reference,
-            lang=intent["lang"],
-            activate_subscription=True,
-            reset_period=bool(intent.get("reset_period", True)),
-            upgrade_meta=upgrade_meta,
-        )
-
-        self._update_p2p_intent_meta(
-            intent_id,
-            {"approved_by": approved_by, "admin_note": note},
-            status="paid",
-            payment_id=payment["payment_id"],
-            matched_humo_tx_id=matched_humo_tx_id or intent.get("matched_humo_tx_id") or None,
-        )
-        if matched_humo_tx_id:
+        try:
+            payment, sub = self.record_payment(
+                email=intent["email"],
+                plan=intent["plan"],
+                amount_usd=intent["amount_usd"],
+                currency="UZS",
+                amount_uzs=paid_uzs,
+                status="paid",
+                provider="humo_p2p",
+                period_months=intent["period_months"],
+                full_name=intent["full_name"],
+                reference=reference,
+                lang=intent["lang"],
+                activate_subscription=True,
+                reset_period=bool(intent.get("reset_period", True)),
+                upgrade_meta=upgrade_meta,
+            )
+        except Exception:
+            # Roll back claim if payment ledger write fails unexpectedly
             with self._conn() as conn:
                 conn.execute(
-                    "UPDATE humo_incoming_txs SET matched_intent_id = ? WHERE tx_id = ?;",
-                    (intent_id, matched_humo_tx_id),
+                    "UPDATE p2p_payment_intents SET status = ?, matched_humo_tx_id = ?, updated_at = ? WHERE intent_id = ?;",
+                    (cur_status, cur_humo_tx, time.time(), intent_id),
                 )
+                if matched_humo_tx_id:
+                    conn.execute(
+                        "UPDATE humo_incoming_txs SET matched_intent_id = NULL WHERE tx_id = ? AND matched_intent_id = ?;",
+                        (matched_humo_tx_id, intent_id),
+                    )
+            raise
+
+        self._update_p2p_intent_meta(intent_id, {}, payment_id=payment["payment_id"])
         return self.get_p2p_intent(intent_id), payment, sub
 
     def attach_receipt_ocr_to_intent(
@@ -1576,13 +1653,14 @@ class GrowthStore:
                     matched_humo_tx_id=matched_tx_id,
                     approved_by="gemini_ocr+humo_bot",
                 )
-                return {
-                    "status": "paid",
-                    "auto_activated": True,
-                    "intent": upd_intent,
-                    "payment": payment,
-                    "subscription": sub,
-                }
+                if payment:
+                    return {
+                        "status": "paid",
+                        "auto_activated": True,
+                        "intent": upd_intent,
+                        "payment": payment,
+                        "subscription": sub,
+                    }
             return {
                 "status": "receipt_verified_awaiting_bank",
                 "auto_activated": False,
@@ -1698,14 +1776,19 @@ class GrowthStore:
             active_intents = [self._row_to_p2p_intent(r, now=ts) for r in rows]
 
         matched_intent_id = None
-        # Priority 1: Exact unique-offset amount match
+        tx_last4 = str(tx_obj.get("card_last4") or "").strip()
+        # Priority 1: Exact unique-offset amount match (matching destination card last4)
         for it in active_intents:
+            if tx_last4 and it.get("card_last4") and tx_last4 != it["card_last4"]:
+                continue
             if abs(float(it["exact_amount_uzs"]) - amt) <= 1.0:
                 matched_intent_id = it["intent_id"]
                 break
         # Priority 2: Receipt-verified intent matching either base or OCR-matched amount
         if not matched_intent_id:
             for it in active_intents:
+                if tx_last4 and it.get("card_last4") and tx_last4 != it["card_last4"]:
+                    continue
                 if it["stored_status"] == "receipt_verified_awaiting_bank":
                     ocr_eval = it.get("ocr_evaluation") or {}
                     target = float(ocr_eval.get("matched_amount_uzs") or it["base_amount_uzs"])
@@ -1719,15 +1802,16 @@ class GrowthStore:
                 matched_humo_tx_id=tx_id,
                 approved_by=f"humo_{source}",
             )
-            tx_obj["matched_intent_id"] = matched_intent_id
-            return {
-                "duplicate": False,
-                "tx": tx_obj,
-                "matched": True,
-                "intent": upd_intent,
-                "payment": payment,
-                "subscription": sub,
-            }
+            if payment:
+                tx_obj["matched_intent_id"] = matched_intent_id
+                return {
+                    "duplicate": False,
+                    "tx": tx_obj,
+                    "matched": True,
+                    "intent": upd_intent,
+                    "payment": payment,
+                    "subscription": sub,
+                }
 
         return {"duplicate": False, "tx": tx_obj, "matched": False}
 

@@ -24,6 +24,7 @@ from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 import re
+import urllib.parse
 from cleaner import SelfHealingCleaner
 from pbi_model import PowerBIModelGenerator
 from domain_classifier import DomainClassifier, DOMAINS, GENERIC_DOMAIN_INFO
@@ -42,6 +43,7 @@ from email_service import (
     process_renewal_reminders,
 )
 from p2p_payments import (
+    PLAN_RANK,
     get_p2p_config,
     compute_plan_uzs_quote,
     compute_upgrade_quote,
@@ -78,6 +80,17 @@ app.json.sort_keys = False
 
 # Authentication configuration
 WORKSPACE_PASSCODE = os.environ.get("WORKSPACE_PASSCODE", "autobi2026")
+_PASSCODE_IS_DEFAULT = "WORKSPACE_PASSCODE" not in os.environ
+_ALLOW_DEFAULT_PASSCODE = os.environ.get("ALLOW_DEFAULT_PASSCODE", "").lower() in ("1", "true", "yes")
+_IS_GUNICORN = os.environ.get("SERVER_SOFTWARE", "").startswith("gunicorn")
+if _IS_GUNICORN and _PASSCODE_IS_DEFAULT and not _ALLOW_DEFAULT_PASSCODE:
+    app.logger.critical("SECURITY: WORKSPACE_PASSCODE is unset (default 'autobi2026'); disabling legacy passcode admin login.")
+
+
+def _legacy_passcode_allowed() -> bool:
+    return not (_IS_GUNICORN and _PASSCODE_IS_DEFAULT and not _ALLOW_DEFAULT_PASSCODE)
+
+
 AUTH_ENABLED = os.environ.get("AUTH_ENABLED", "true").lower() in ("true", "1", "yes")
 
 # Cryptographic token signing key
@@ -134,6 +147,27 @@ def _track_backend_feature(feature: str, section: str = "workspace", page: str =
 
 # In-memory IP rate limiter for login attempts (max 5 failed attempts per 15 min)
 FAILED_LOGINS = {}
+_RATE_LIMIT_BUCKETS: Dict[str, Dict[str, list]] = {}
+_RATE_LIMIT_LOCK = threading.Lock()
+
+
+def _check_rate_limit(bucket: str, key: str, max_hits: int, window_sec: int) -> bool:
+    """Thread-safe sliding-window in-memory rate limiter. Returns True if allowed."""
+    now = time.time()
+    cutoff = now - float(window_sec)
+    with _RATE_LIMIT_LOCK:
+        store = _RATE_LIMIT_BUCKETS.setdefault(bucket, {})
+        hits = [t for t in store.get(key, []) if t > cutoff]
+        if len(hits) >= max_hits:
+            store[key] = hits
+            return False
+        hits.append(now)
+        store[key] = hits
+        if len(store) > 5000:
+            stale = [k for k, vals in store.items() if not vals or vals[-1] <= cutoff]
+            for k in stale[:2000]:
+                store.pop(k, None)
+        return True
 
 def check_login_rate_limit(ip: str) -> bool:
     """Returns True if the IP is allowed to attempt login, False if rate-limited."""
@@ -219,7 +253,7 @@ def get_current_user():
 
     # 3. Check X-Workspace-Key header with constant-time comparison (for tests/APIs)
     key_header = request.headers.get("X-Workspace-Key")
-    if key_header and hmac.compare_digest(key_header, WORKSPACE_PASSCODE):
+    if key_header and _legacy_passcode_allowed() and hmac.compare_digest(key_header, WORKSPACE_PASSCODE):
         return "api-client@autobi.local"
     return None
 
@@ -250,6 +284,73 @@ def require_admin(f):
             return jsonify({"success": False, "error": "Admin access required."}), 403
         return f(*args, **kwargs)
     return decorated
+
+
+def require_plan(min_plan: str = "pro"):
+    """Enforce server-side subscription tier entitlements (allowing admins and active/trialing plans)."""
+    min_rank = PLAN_RANK.get(str(min_plan or "pro").lower(), 1)
+    def decorator(f):
+        @functools.wraps(f)
+        def decorated(*args, **kwargs):
+            user = get_current_user()
+            if not user:
+                return jsonify({"success": False, "error": "Authentication required.", "auth_required": True}), 401
+            if is_admin_user(user):
+                return f(*args, **kwargs)
+            sub = growth_store.get_subscription(user)
+            cur_rank = PLAN_RANK.get(str(sub.get("plan") or "starter").lower(), 0) if sub.get("status") in ("active", "trialing") else 0
+            if cur_rank < min_rank:
+                return jsonify({
+                    "success": False,
+                    "error": f"This feature requires an active AutoBI {str(min_plan).capitalize()} plan or free trial.",
+                    "upgrade_required": True,
+                    "required_plan": str(min_plan).lower(),
+                }), 403
+            return f(*args, **kwargs)
+        return decorated
+    return decorator
+
+
+_CSRF_PROTECTED_PREFIXES = (
+    "/api/admin/",
+    "/api/payments/p2p/intent",
+    "/api/trial/activate",
+    "/api/telegram/setup-webhook",
+)
+
+
+def _allowed_csrf_hosts() -> set:
+    hosts = {request.host.split(":", 1)[0].lower()}
+    for env_k in ("PUBLIC_BASE_URL", "APP_PUBLIC_URL"):
+        raw = os.environ.get(env_k, "").strip()
+        if raw:
+            try:
+                parsed = urllib.parse.urlparse(raw)
+                if parsed.hostname:
+                    hosts.add(parsed.hostname.lower())
+            except Exception:
+                pass
+    return hosts
+
+
+@app.before_request
+def _enforce_same_origin_csrf():
+    if request.method not in ("POST", "PUT", "PATCH", "DELETE"):
+        return None
+    if not any(request.path.startswith(pref) for pref in _CSRF_PROTECTED_PREFIXES):
+        return None
+    if "autobi_user" not in request.cookies:
+        return None
+    origin_hdr = (request.headers.get("Origin") or request.headers.get("Referer") or "").strip()
+    if not origin_hdr:
+        return None
+    try:
+        origin_host = (urllib.parse.urlparse(origin_hdr).hostname or "").lower()
+    except Exception:
+        origin_host = ""
+    if not origin_host or origin_host not in _allowed_csrf_hosts():
+        return jsonify({"success": False, "error": "Cross-origin request blocked (CSRF protection)."}), 403
+    return None
 
 
 def sanitize_df_for_csv_export(df: pd.DataFrame) -> pd.DataFrame:
@@ -1282,9 +1383,8 @@ def auth_telegram_webapp():
 
     data = request.get_json(silent=True) or {}
     init_data = (data.get("init_data") or "").strip()
-    bot_token_override = data.get("bot_token")
     try:
-        tg_user = verify_telegram_webapp_init_data(init_data, bot_token=bot_token_override)
+        tg_user = verify_telegram_webapp_init_data(init_data)
     except ValueError as ve:
         return jsonify({"success": False, "error": str(ve)}), 401
 
@@ -1441,7 +1541,7 @@ def auth_login():
                 "error": "Invalid email or password."
             }), 401
         # Unregistered email: allow legacy workspace passcode ONLY if it explicitly matches WORKSPACE_PASSCODE
-        if hmac.compare_digest(secret, WORKSPACE_PASSCODE):
+        if _legacy_passcode_allowed() and hmac.compare_digest(secret, WORKSPACE_PASSCODE):
             reset_failed_logins(client_ip)
             res = jsonify({
                 "success": True,
@@ -1457,7 +1557,7 @@ def auth_login():
         }), 401
 
     # API passcode-only compatibility (no email supplied)
-    if not hmac.compare_digest(secret, WORKSPACE_PASSCODE):
+    if not (_legacy_passcode_allowed() and hmac.compare_digest(secret, WORKSPACE_PASSCODE)):
         record_failed_login(client_ip)
         return jsonify({"success": False, "error_code": "err_invalid_credentials", "error": "Invalid workspace access passcode."}), 401
 
@@ -1552,6 +1652,7 @@ def upload_file():
 
 @app.route("/api/ingest-url", methods=["POST"])
 @require_auth
+@require_plan("pro")
 def ingest_google_sheet_url():
     """Ingest a live Google Sheets URL, clean it, and build the Power BI model with live refresh."""
     data = request.get_json(silent=True) or {}
@@ -1586,6 +1687,7 @@ def ingest_google_sheet_url():
 
 @app.route("/api/ingest-sql", methods=["POST"])
 @require_auth
+@require_plan("business")
 def ingest_readonly_sql():
     """Execute a validated read-only SELECT query on PostgreSQL/MySQL and build the BI workspace."""
     data = request.get_json(silent=True) or {}
@@ -2213,6 +2315,7 @@ def list_saved_reports():
 
 @app.route("/api/reports", methods=["POST"])
 @require_auth
+@require_plan("pro")
 def save_current_report():
     """Opt-in: Save an active analysis session into the encrypted My Reports gallery."""
     user = get_current_user()
@@ -2263,6 +2366,7 @@ def open_saved_report(report_id: str):
 
 @app.route("/api/reports/<report_id>/refresh", methods=["POST"])
 @require_auth
+@require_plan("pro")
 def refresh_saved_report(report_id: str):
     """Upload a new file (or re-pull linked source) to append a new snapshot and compute MoM deltas."""
     user = get_current_user()
@@ -2425,6 +2529,7 @@ def get_report_schedule(report_id: str):
 
 @app.route("/api/reports/<report_id>/schedule", methods=["POST"])
 @require_auth
+@require_plan("business")
 def upsert_report_schedule(report_id: str):
     user = get_current_user()
     if not reports_store.get_report(user, report_id):
@@ -2465,6 +2570,7 @@ def delete_report_schedule(report_id: str):
 
 @app.route("/api/reports/<report_id>/schedule/test-run", methods=["POST"])
 @require_auth
+@require_plan("business")
 def test_run_report_schedule(report_id: str):
     user = get_current_user()
     if not reports_store.get_report(user, report_id):
@@ -2554,6 +2660,7 @@ def telegram_poll_connection():
 
 @app.route("/api/telegram/dispatch", methods=["POST"])
 @require_auth
+@require_plan("business")
 def telegram_dispatch():
     """Dispatch executive digest and interactive HTML report directly to Telegram (single or multiple targets)."""
     data = request.get_json(silent=True) or {}
@@ -2590,7 +2697,7 @@ def _tg_webhook_secret() -> str:
 
 
 @app.route("/api/telegram/setup-webhook", methods=["POST"])
-@require_auth
+@require_admin
 def setup_telegram_webhook():
     """Register bot webhook, slash commands, and native Menu WebApp launcher."""
     from telegram_client import configure_telegram_bot_webapp, get_webapp_base_url
@@ -2603,7 +2710,6 @@ def setup_telegram_webhook():
             webhook_url=webhook_url,
             webapp_url=webapp_url,
             secret_token=_tg_webhook_secret(),
-            bot_token=data.get("bot_token"),
         )
         return jsonify({"success": True, "webhook_url": webhook_url, "webapp_url": webapp_url, "telegram": res})
     except ValueError as ve:
@@ -2626,8 +2732,7 @@ def telegram_webhook():
     )
 
     secret_hdr = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "").strip()
-    strict_mode = os.environ.get("TELEGRAM_WEBHOOK_STRICT", "").lower() in ("1", "true", "yes")
-    if (secret_hdr or strict_mode) and not hmac.compare_digest(secret_hdr, _tg_webhook_secret()):
+    if not secret_hdr or not hmac.compare_digest(secret_hdr, _tg_webhook_secret()):
         return jsonify({"ok": False, "error": "Invalid webhook secret token."}), 403
 
     update = request.get_json(silent=True) or {}
@@ -2647,9 +2752,12 @@ def telegram_webhook():
         cb_data = str(cb.get("data") or "").strip()
         cb_msg = cb.get("message") or {}
         cb_chat_id = str((cb_msg.get("chat") or {}).get("id") or "")
+        cb_from_obj = cb.get("from")
+        cb_from_id = str(cb_from_obj.get("id") or "") if isinstance(cb_from_obj, dict) else ""
         cfg = get_p2p_config()
         if cb_data.startswith(("p2p_approve:", "p2p_reject:")):
-            if not cfg["admin_telegram_chat_id"] or cb_chat_id != cfg["admin_telegram_chat_id"]:
+            admin_id = cfg["admin_telegram_chat_id"]
+            if not admin_id or cb_chat_id != admin_id or (cb_from_obj is not None and cb_from_id != admin_id):
                 _answer_tg_callback(token, cb_id, "Unauthorized admin chat.")
                 return jsonify({"ok": True, "handled": "p2p_callback_unauthorized"})
             action, intent_id = cb_data.split(":", 1)
@@ -2711,7 +2819,14 @@ def telegram_webhook():
 
     # 0.5 Admin-forwarded @HUMOcardbot incoming credit message -> instant reconciliation
     p2p_cfg = get_p2p_config()
-    if p2p_cfg["admin_telegram_chat_id"] and str(chat_id) == p2p_cfg["admin_telegram_chat_id"]:
+    msg_from_obj = msg.get("from")
+    msg_from_id = str(msg_from_obj.get("id") or "") if isinstance(msg_from_obj, dict) else ""
+    is_tg_admin = bool(
+        p2p_cfg["admin_telegram_chat_id"]
+        and str(chat_id) == p2p_cfg["admin_telegram_chat_id"]
+        and (msg_from_obj is None or msg_from_id == p2p_cfg["admin_telegram_chat_id"])
+    )
+    if is_tg_admin:
         humo_parsed = parse_humobot_message(text)
         if humo_parsed:
             res = growth_store.ingest_humo_credit(humo_parsed, source="telegram_forward")
@@ -2793,8 +2908,14 @@ def telegram_webhook():
             cfg = get_p2p_config()
             receipt_sha = hashlib.sha256(raw_bytes).hexdigest()
 
+            sender_tg_email = normalize_email(f"tg_{chat_id}@telegram.autobi.uz")
+            sender_is_admin = bool(cfg["admin_telegram_chat_id"] and str(chat_id) == cfg["admin_telegram_chat_id"])
+
             m_intent = re.search(r"\b(p2p_[a-f0-9]{8,24})\b", text, re.IGNORECASE)
             target_intent = growth_store.get_p2p_intent(m_intent.group(1).lower()) if m_intent else None
+            # Only allow linking to an intent owned by this Telegram user (or by the configured admin)
+            if target_intent and not sender_is_admin and normalize_email(target_intent["email"]) != sender_tg_email:
+                target_intent = None
 
             exp_exact = target_intent["exact_amount_uzs"] if target_intent else 0.0
             exp_base = target_intent["base_amount_uzs"] if target_intent else 0.0
@@ -2864,6 +2985,8 @@ def telegram_webhook():
 
             if not target_intent and ocr_amt > 0 and not tampered:
                 for candidate in growth_store.list_p2p_intents(status="pending", limit=50):
+                    if not sender_is_admin and normalize_email(candidate["email"]) != sender_tg_email:
+                        continue
                     if abs(candidate["exact_amount_uzs"] - ocr_amt) <= 50.0 or abs(candidate["base_amount_uzs"] - ocr_amt) <= 50.0:
                         target_intent = candidate
                         break
@@ -3165,6 +3288,8 @@ def _parse_admin_filters() -> dict:
 @app.route("/api/events/track", methods=["POST"])
 def track_user_events():
     """Ingest real-time anonymized or authenticated page/section/feature events."""
+    if not _check_rate_limit("events_track", get_client_ip(), max_hits=120, window_sec=60):
+        return jsonify({"success": False, "error": "Too many events. Please slow down."}), 429
     raw = request.get_data(cache=False, as_text=True) or "{}"
     try:
         data = json.loads(raw)
@@ -3239,6 +3364,9 @@ def trial_eligibility():
 @app.route("/api/trial/activate", methods=["POST"])
 def activate_exit_intent_trial():
     """Activate a 1-month free Pro trial with zero card requirement and zero auto-withdraw."""
+    client_ip = get_client_ip()
+    if not _check_rate_limit("trial_activate_ip", client_ip, max_hits=5, window_sec=86400):
+        return jsonify({"success": False, "error": "Too many trial requests from this network. Please try again later."}), 429
     data = request.get_json(silent=True) or {}
     lang = normalize_lang(data.get("lang") or resolve_lang(request)) or "en"
     user = get_current_user()
@@ -3246,6 +3374,8 @@ def activate_exit_intent_trial():
     full_name = (data.get("full_name") or "").strip()
 
     if not user:
+        if not check_login_rate_limit(client_ip):
+            return jsonify({"success": False, "error": "Too many failed attempts. Please wait 15 minutes before trying again."}), 429
         email = normalize_email(data.get("email") or "")
         password = (data.get("password") or "").strip()
         if not email or not _EMAIL_RE.match(email):
@@ -3256,7 +3386,9 @@ def activate_exit_intent_trial():
         if users_vault.user_exists(email):
             auth_state, profile = users_vault.authenticate_user(email, password)
             if auth_state != "ok":
-                return jsonify({"success": False, "error": "Account exists — please enter your correct password to activate the trial."}), 401
+                record_failed_login(client_ip)
+                return jsonify({"success": False, "error": "Invalid email or password."}), 401
+            reset_failed_logins(client_ip)
             full_name = full_name or (profile or {}).get("full_name", "")
         else:
             created, _ = users_vault.create_user(email, password, full_name=full_name)
@@ -3736,6 +3868,9 @@ def subscription_upgrade_options():
 @app.route("/api/payments/p2p/intent", methods=["POST"])
 def p2p_create_intent():
     """Create a pending Humo P2P payment intent (with prorated upgrade credit when applicable)."""
+    client_ip = get_client_ip()
+    if not _check_rate_limit("p2p_intent_ip", client_ip, max_hits=15, window_sec=900):
+        return jsonify({"success": False, "error": "Too many checkout requests. Please wait a few minutes."}), 429
     data = request.get_json(silent=True) or {}
     plan = str(data.get("plan") or "pro").strip().lower()
     billing_cycle = str(data.get("billing_cycle") or "monthly").strip().lower()
@@ -3750,6 +3885,8 @@ def p2p_create_intent():
     user = get_current_user()
     is_new_user = False
     if not user:
+        if not check_login_rate_limit(client_ip):
+            return jsonify({"success": False, "error": "Too many failed attempts. Please wait 15 minutes before trying again."}), 429
         email = normalize_email(data.get("email") or "")
         password = (data.get("password") or "").strip()
         if not email or not _EMAIL_RE.match(email):
@@ -3759,7 +3896,9 @@ def p2p_create_intent():
         if users_vault.user_exists(email):
             auth_state, profile = users_vault.authenticate_user(email, password)
             if auth_state != "ok":
-                return jsonify({"success": False, "error": "Account exists — please enter your correct password."}), 401
+                record_failed_login(client_ip)
+                return jsonify({"success": False, "error": "Invalid email or password."}), 401
+            reset_failed_logins(client_ip)
             full_name = full_name or (profile or {}).get("full_name", "")
         else:
             created, _ = users_vault.create_user(email, password, full_name=full_name)
@@ -3857,6 +3996,12 @@ def p2p_upload_receipt(intent_id: str):
     if intent["status"] == "expired":
         return jsonify({"success": False, "error": "This payment intent has expired. Please start a new checkout."}), 409
 
+    client_ip = get_client_ip()
+    if not _check_rate_limit("p2p_receipt_intent", intent_id, max_hits=5, window_sec=3600):
+        return jsonify({"success": False, "error": "Maximum receipt upload attempts reached for this payment intent. Please contact support@autobi.uz."}), 429
+    if not _check_rate_limit("p2p_receipt_ip", client_ip, max_hits=15, window_sec=900):
+        return jsonify({"success": False, "error": "Too many receipt uploads. Please wait a few minutes."}), 429
+
     if "file" not in request.files:
         return jsonify({"success": False, "error": "Please attach your payment receipt image or PDF."}), 400
     f = request.files["file"]
@@ -3919,11 +4064,10 @@ def p2p_humo_webhook():
     cfg = get_p2p_config()
     raw_body = request.get_data(cache=True) or b""
     sig = request.headers.get("X-P2P-Signature", "").strip()
-    hdr_secret = request.headers.get("X-P2P-Webhook-Secret", "").strip()
+    ts_hdr = request.headers.get("X-P2P-Timestamp", "").strip()
 
-    sig_ok = verify_p2p_webhook_signature(raw_body, sig, cfg["webhook_secret"]) if sig else False
-    sec_ok = hmac.compare_digest(hdr_secret, cfg["webhook_secret"]) if hdr_secret else False
-    if not (sig_ok or sec_ok):
+    sig_ok = verify_p2p_webhook_signature(raw_body, sig, cfg["webhook_secret"], timestamp_hdr=ts_hdr) if sig else False
+    if not sig_ok:
         return jsonify({"success": False, "error": "Invalid webhook signature."}), 401
 
     data = request.get_json(silent=True) or {}
@@ -4131,6 +4275,8 @@ def add_security_headers(response):
         response.headers["X-Frame-Options"] = "SAMEORIGIN"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    if _is_https_request():
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     frame_rule = "frame-ancestors 'self' https://web.telegram.org https://*.telegram.org; " if is_tg_frame else ""
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; "

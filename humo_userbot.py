@@ -43,7 +43,9 @@ def _sign_and_post(webhook_url: str, secret: str, raw_text: str, msg_id: int, re
         "telegram_message_id": int(msg_id or 0),
         "source": "userbot",
     }).encode("utf-8")
-    sig = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+    ts = str(int(time.time()))
+    signed_data = f"{ts}.".encode("utf-8") + payload
+    sig = hmac.new(secret.encode("utf-8"), signed_data, hashlib.sha256).hexdigest()
 
     for attempt in range(1, retries + 1):
         req = urllib.request.Request(
@@ -52,6 +54,7 @@ def _sign_and_post(webhook_url: str, secret: str, raw_text: str, msg_id: int, re
             method="POST",
             headers={
                 "Content-Type": "application/json",
+                "X-P2P-Timestamp": ts,
                 "X-P2P-Signature": f"sha256={sig}",
                 "User-Agent": "AutoBI-HumoUserbot/1.0",
             },

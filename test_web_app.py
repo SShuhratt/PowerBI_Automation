@@ -1101,6 +1101,14 @@ def test_saved_reports_and_mom_refresh():
     assert up_res.status_code == 200
     sid = up_res.get_json()["session_id"]
 
+    # Free Starter user cannot save reports (server-side entitlement check)
+    assert client_b.post("/api/reports", json={"session_id": sid, "title": "Should Fail"}).status_code == 403
+    assert client_a.post("/api/reports", json={"session_id": sid, "title": "Starter Save Blocked"}).status_code == 403
+
+    # Activate Pro plan for User A (trial or paid) -> saving reports succeeds
+    from growth_store import growth_store
+    growth_store.upsert_subscription(email_a, plan="pro", status="active", period_days=30)
+
     # Save report
     save_res = client_a.post("/api/reports", json={"session_id": sid, "title": "Monthly Secret Retail", "period_label": "2026-01"})
     assert save_res.status_code == 201
@@ -1367,10 +1375,18 @@ def test_telegram_webapp_and_interactive_bot():
     init_data = urllib.parse.urlencode({**params, "hash": sig_hash})
 
     # Tampered initData is rejected with 401
-    assert client.post("/api/auth/telegram-webapp", json={"init_data": init_data + "tamper", "bot_token": test_bot_token}).status_code == 401
+    with patch("telegram_client.get_default_telegram_config", return_value=(test_bot_token, "99887766")):
+        assert client.post("/api/auth/telegram-webapp", json={"init_data": init_data + "tamper"}).status_code == 401
 
-    # Valid signed initData authenticates into encrypted tg_99887766@telegram.autobi.uz workspace
-    auth_res = client.post("/api/auth/telegram-webapp", json={"init_data": init_data, "bot_token": test_bot_token})
+        # Attacker-supplied bot_token override is ignored -> 401 when server token differs
+        evil_tok = "987654321:ZZZZZZ1234567890abcdef1234567890xyz"
+        evil_key = std_hmac.new(b"WebAppData", evil_tok.encode("utf-8"), hashlib.sha256).digest()
+        evil_hash = std_hmac.new(evil_key, data_check.encode("utf-8"), hashlib.sha256).hexdigest()
+        evil_init = urllib.parse.urlencode({**params, "hash": evil_hash})
+        assert client.post("/api/auth/telegram-webapp", json={"init_data": evil_init, "bot_token": evil_tok}).status_code == 401
+
+        # Valid signed initData authenticates into encrypted tg_99887766@telegram.autobi.uz workspace
+        auth_res = client.post("/api/auth/telegram-webapp", json={"init_data": init_data})
     assert auth_res.status_code == 200
     auth_json = auth_res.get_json()
     assert auth_json["success"] is True
@@ -2042,6 +2058,8 @@ def test_p2p_humo_payments_and_gemini_ocr():
     assert growth_store.get_subscription(email3)["status"] == "active"
 
     # 7. Telegram admin callback_query approve + forwarded @HUMOcardbot message
+    from web_app import _tg_webhook_secret
+    tg_wh_hdrs = {"X-Telegram-Bot-Api-Secret-Token": _tg_webhook_secret()}
     email4 = f"p2p_u4_{uuid.uuid4().hex[:6]}@corp.uz"
     it4 = app.test_client().post("/api/payments/p2p/intent", json={"plan": "business", "billing_cycle": "monthly", "email": email4, "password": "Password123!"}).get_json()["intent"]
     with patch.dict(os.environ, {"ADMIN_TELEGRAM_CHAT_ID": "999888777"}):
@@ -2049,10 +2067,11 @@ def test_p2p_humo_payments_and_gemini_ocr():
             cb_res = client.post("/api/telegram/webhook", json={
                 "callback_query": {
                     "id": "cb_test_1",
+                    "from": {"id": 999888777},
                     "data": f"p2p_approve:{it4['intent_id']}",
                     "message": {"chat": {"id": 999888777}},
                 }
-            })
+            }, headers=tg_wh_hdrs)
             assert cb_res.status_code == 200 and cb_res.get_json()["handled"] == "p2p_approved"
     assert growth_store.get_subscription(email4)["status"] == "active"
     assert growth_store.get_subscription(email4)["plan"] == "business"
@@ -2094,7 +2113,7 @@ def test_p2p_humo_payments_and_gemini_ocr():
                     "chat": {"id": 5995416710, "type": "private", "first_name": "Shuhrat"},
                     "photo": [{"file_id": "small_1"}, {"file_id": "big_2"}],
                 }
-            })
+            }, headers=tg_wh_hdrs)
             # Retried Telegram webhook with identical update_id must be ignored immediately (no duplicate messages!)
             tg_retry_res = client.post("/api/telegram/webhook", json={
                 "update_id": dup_upd_id,
@@ -2102,7 +2121,7 @@ def test_p2p_humo_payments_and_gemini_ocr():
                     "chat": {"id": 5995416710, "type": "private", "first_name": "Shuhrat"},
                     "photo": [{"file_id": "small_1"}, {"file_id": "big_2"}],
                 }
-            })
+            }, headers=tg_wh_hdrs)
             assert mock_tg_send.call_count == 1
     assert tg_photo_res.status_code == 200
     tg_photo_json = tg_photo_res.get_json()
@@ -2128,7 +2147,7 @@ def test_p2p_humo_payments_and_gemini_ocr():
             drop_res = client.post("/api/telegram/webhook", json={
                 "update_id": int(uuid.uuid4().int % 900000000) + 100000,
                 "message": {"chat": {"id": 5995416710, "type": "private"}, media_key: media_val},
-            })
+            }, headers=tg_wh_hdrs)
             assert drop_res.status_code == 200 and drop_res.get_json().get("ignored") == "unsupported_media"
         assert mock_never_ai.call_count == 0 and mock_never_dl.call_count == 0
 
@@ -2178,7 +2197,7 @@ def test_p2p_humo_payments_and_gemini_ocr():
                     "chat": {"id": 5995416710, "type": "private", "first_name": "Shuhrat"},
                     "document": {"file_id": "pdf_data_1", "file_name": "q4_sales.pdf"},
                 }
-            })
+            }, headers=tg_wh_hdrs)
             assert tg_data_pdf.status_code == 200 and tg_data_pdf.get_json()["handled"] == "tg_data_pdf_bi"
             assert mock_disp.call_count == 1
 
@@ -2293,6 +2312,217 @@ def test_plan_upgrade_proration_and_flow():
     print("[PASS] test_plan_upgrade_proration_and_flow (Prorated Pro->Business, cycle upgrade, renewal stack, downgrade block & Studio UI)")
 
 
+def test_monetization_and_telegram_security_hardening():
+    """Verify C1-C3, H1-H4, and M3 cybersecurity hardening across payments, Telegram, auth, CSRF & HSTS."""
+    import os
+    import hashlib
+    import hmac
+    import json
+    import time
+    import uuid
+    import urllib.parse
+    from unittest.mock import patch, MagicMock
+    from growth_store import growth_store
+    from p2p_payments import get_p2p_config, compute_upgrade_quote, verify_receipt_with_gemini, evaluate_receipt_against_intent
+    from web_app import _tg_webhook_secret, _RATE_LIMIT_BUCKETS, FAILED_LOGINS
+
+    client = app.test_client()
+    wh_hdrs = {"X-Telegram-Bot-Api-Secret-Token": _tg_webhook_secret()}
+    cfg = get_p2p_config()
+
+    # C1: Telegram webhook rejects missing secret header unconditionally & rejects mismatched callback from.id
+    no_hdr = client.post("/api/telegram/webhook", json={
+        "callback_query": {"id": "cb_evil", "from": {"id": 111}, "data": "p2p_approve:p2p_fake1234", "message": {"chat": {"id": 999888777}}}
+    })
+    assert no_hdr.status_code == 403
+    with patch.dict(os.environ, {"ADMIN_TELEGRAM_CHAT_ID": "999888777"}), patch("web_app._answer_tg_callback"):
+        bad_from = client.post("/api/telegram/webhook", json={
+            "callback_query": {"id": "cb_evil2", "from": {"id": 123456}, "data": "p2p_approve:p2p_fake1234", "message": {"chat": {"id": 999888777}}}
+        }, headers=wh_hdrs)
+        assert bad_from.status_code == 200 and bad_from.get_json()["handled"] == "p2p_callback_unauthorized"
+
+    # C2: Telegram Mini App rejects client-controlled bot_token override
+    server_tok = "123456789:SERVERTOKEN1234567890abcdef1234567890"
+    attacker_tok = "987654321:ATTACKERTOKEN1234567890abcdef123456"
+    params = {"auth_date": str(int(time.time())), "user": json.dumps({"id": 777000111, "first_name": "Victim"})}
+    dcs = "\n".join(f"{k}={params[k]}" for k in sorted(params.keys()))
+    atk_key = hmac.new(b"WebAppData", attacker_tok.encode(), hashlib.sha256).digest()
+    atk_sig = hmac.new(atk_key, dcs.encode(), hashlib.sha256).hexdigest()
+    atk_init = urllib.parse.urlencode({**params, "hash": atk_sig})
+    with patch("telegram_client.get_default_telegram_config", return_value=(server_tok, "777000111")):
+        assert client.post("/api/auth/telegram-webapp", json={"init_data": atk_init, "bot_token": attacker_tok}).status_code == 401
+
+    # C3: Non-admin cannot call /api/telegram/setup-webhook (403); admin succeeds (mocked)
+    free_client = app.test_client()
+    free_email = f"sec_free_{uuid.uuid4().hex[:6]}@corp.uz"
+    assert free_client.post("/api/auth/register", json={"email": free_email, "password": "Password123!"}).status_code == 200
+    assert free_client.post("/api/telegram/setup-webhook", json={"webhook_url": "https://evil.example/hook"}).status_code == 403
+    with patch("telegram_client.configure_telegram_bot_webapp", return_value={"ok": True}):
+        assert client.post("/api/telegram/setup-webhook", json={}, headers=AUTH_HEADERS).status_code == 200
+
+    # H1a: Atomic deposit claim — same humo_incoming_txs row cannot finalize two intents
+    em_a = f"atom_a_{uuid.uuid4().hex[:6]}@corp.uz"
+    em_b = f"atom_b_{uuid.uuid4().hex[:6]}@corp.uz"
+    it_a = growth_store.create_p2p_intent(em_a, "pro", "monthly", 1, 19.0, 245000, use_unique_offset=False)
+    it_b = growth_store.create_p2p_intent(em_b, "pro", "monthly", 1, 19.0, 245000, use_unique_offset=False)
+    humo_res = growth_store.ingest_humo_credit({
+        "amount_uzs": 999111.0,
+        "card_last4": cfg["card_last4"],
+        "source_app": "TEST",
+        "tx_time_raw": "12:00 23.12.2026",
+        "tx_timestamp": time.time(),
+        "raw_hash": uuid.uuid4().hex,
+    }, source="unit_test")
+    shared_tx_id = humo_res["tx"]["tx_id"]
+    _, pay_a, _ = growth_store.finalize_p2p_intent_paid(it_a["intent_id"], matched_humo_tx_id=shared_tx_id, approved_by="test")
+    _, pay_b, _ = growth_store.finalize_p2p_intent_paid(it_b["intent_id"], matched_humo_tx_id=shared_tx_id, approved_by="test")
+    assert pay_a is not None and pay_b is None
+    assert growth_store.get_p2p_intent(it_b["intent_id"])["stored_status"] == "pending"
+
+    # H1b: Per-user active pending intent cap (3rd creation expires oldest so at most 2 remain pending)
+    cap_email = f"cap_{uuid.uuid4().hex[:6]}@corp.uz"
+    c1 = growth_store.create_p2p_intent(cap_email, "pro", "monthly", 1, 19.0, 245000)
+    c2 = growth_store.create_p2p_intent(cap_email, "pro", "monthly", 1, 19.0, 245000)
+    c3 = growth_store.create_p2p_intent(cap_email, "pro", "monthly", 1, 19.0, 245000)
+    assert growth_store.get_p2p_intent(c1["intent_id"])["stored_status"] == "expired"
+    assert growth_store.get_p2p_intent(c3["intent_id"])["stored_status"] == "pending"
+
+    # H1c: Non-admin Telegram chat cannot link receipt to another user's pending intent or leak email
+    victim_email = f"victim_{uuid.uuid4().hex[:6]}@private.uz"
+    vit = growth_store.create_p2p_intent(victim_email, "pro", "monthly", 1, 19.0, 245000, use_unique_offset=True)
+    mock_ocr_match = {
+        "available": True, "ocr_status": "ok", "model": "gemini-3.5-flash-lite",
+        "extracted": {
+            "document_category": "payment_receipt", "document_summary": "Receipt",
+            "has_extractable_table": False, "is_payment_receipt": True, "status": "success",
+            "amount_uzs": float(vit["exact_amount_uzs"]), "currency": "UZS",
+            "recipient_card_last4": cfg["card_last4"], "payment_app": "Payme",
+            "transaction_id": f"TX-{uuid.uuid4().hex[:8]}", "confidence": 0.99, "tampering_detected": False,
+        },
+    }
+    fake_png = b"\x89PNG\r\n\x1a\n" + b"Z" * 64
+    with patch.dict(app.config, {"TESTING": True}), \
+         patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": server_tok, "ADMIN_TELEGRAM_CHAT_ID": "999888777"}), \
+         patch("telegram_client.download_telegram_file", return_value=(io.BytesIO(fake_png), "r.png")), \
+         patch("web_app.verify_receipt_with_gemini", return_value=mock_ocr_match), \
+         patch("telegram_client.send_telegram_message") as mock_leak_chk:
+        r_chk = client.post("/api/telegram/webhook", json={
+            "update_id": int(uuid.uuid4().int % 900000000) + 100000,
+            "message": {
+                "chat": {"id": 444555666, "type": "private"},
+                "caption": vit["intent_id"],
+                "photo": [{"file_id": "p1"}],
+            }
+        }, headers=wh_hdrs)
+        assert r_chk.status_code == 200
+        assert r_chk.get_json()["handled"] == "tg_receipt_checked"
+        assert victim_email not in mock_leak_chk.call_args[0][0]
+    assert growth_store.get_p2p_intent(vit["intent_id"])["stored_status"] == "pending"
+
+    # H1d: Gemini OCR prompt does NOT include expected UZS amount or card last4
+    import sys
+    import types
+    captured_prompt = {}
+    mock_client = MagicMock()
+    def _fake_create(**kwargs):
+        captured_prompt["text"] = kwargs["input"][0]["text"]
+        resp = MagicMock()
+        resp.output_text = json.dumps(mock_ocr_match["extracted"])
+        return resp
+    mock_client.interactions.create.side_effect = _fake_create
+    fake_genai_mod = types.ModuleType("google.genai")
+    fake_genai_mod.Client = MagicMock(return_value=mock_client)
+    fake_google_mod = types.ModuleType("google")
+    fake_google_mod.genai = fake_genai_mod
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "test_key"}), \
+         patch.dict(sys.modules, {"google": fake_google_mod, "google.genai": fake_genai_mod}):
+        verify_receipt_with_gemini(fake_png, "image/png", 245777.0, 245000.0, expected_card_last4="9876")
+    assert "245777" not in captured_prompt["text"]
+    assert "9876" not in captured_prompt["text"]
+    assert "untrusted visual data" in captured_prompt["text"].lower()
+
+    # H1e: Stale receipt timestamp (>48h old) is rejected
+    stale_ocr = {
+        "available": True, "ocr_status": "ok",
+        "extracted": {**mock_ocr_match["extracted"], "timestamp_raw": "10:00 01.01.2020"},
+    }
+    stale_eval = evaluate_receipt_against_intent(stale_ocr, vit, expected_card_last4=cfg["card_last4"])
+    assert stale_eval["passed"] is False and any("older than 48 hours" in r for r in stale_eval["reasons"])
+
+    # H2a: Trial Gmail plus/dot alias dedup (test.user+2@gmail.com blocked after testuser@gmail.com)
+    g1 = f"sec{uuid.uuid4().hex[:8]}@gmail.com"
+    g_local, g_dom = g1.split("@")
+    g2 = f"{g_local[:3]}.{g_local[3:]}+alias@{g_dom}"
+    ok1, _ = growth_store.activate_free_trial(g1, plan="pro", days=30)
+    ok2, err2 = growth_store.activate_free_trial(g2, plan="pro", days=30)
+    assert ok1 is True and ok2 is False and "already been claimed" in err2["error"].lower()
+
+    # H2b: Brute-force rate limit & anti-enumeration on /api/trial/activate & /api/payments/p2p/intent
+    bf_ip = f"10.99.{uuid.uuid4().int % 200}.{(uuid.uuid4().int % 200) + 1}"
+    bf_email = f"bf_{uuid.uuid4().hex[:6]}@corp.uz"
+    assert app.test_client().post("/api/auth/register", json={"email": bf_email, "password": "RealPassword123!"}).status_code == 200
+    FAILED_LOGINS.pop(bf_ip, None)
+    bf_hdr = {"CF-Connecting-IP": bf_ip}
+    for _ in range(5):
+        r_bf = app.test_client().post("/api/payments/p2p/intent", json={"plan": "pro", "email": bf_email, "password": "WrongPassword!"}, headers=bf_hdr)
+        assert r_bf.status_code == 401
+        assert "account exists" not in r_bf.get_json()["error"].lower()
+    r_locked = app.test_client().post("/api/trial/activate", json={"email": bf_email, "password": "WrongPassword!"}, headers=bf_hdr)
+    assert r_locked.status_code == 429
+
+    # H2c: Per-intent receipt upload rate limit (max 5/hr)
+    rl_client = app.test_client()
+    rl_email = f"rl_{uuid.uuid4().hex[:6]}@corp.uz"
+    rl_it = rl_client.post("/api/payments/p2p/intent", json={"plan": "pro", "email": rl_email, "password": "Password123!"}).get_json()["intent"]
+    _RATE_LIMIT_BUCKETS.get("p2p_receipt_intent", {}).pop(rl_it["intent_id"], None)
+    with patch("web_app.verify_receipt_with_gemini", return_value={"available": False, "ocr_status": "manual_review_no_api_key", "reason": "test"}):
+        for i in range(5):
+            r_up = rl_client.post(
+                f"/api/payments/p2p/intent/{rl_it['intent_id']}/receipt",
+                data={"file": (io.BytesIO(fake_png + bytes([i])), f"r{i}.png")},
+                content_type="multipart/form-data",
+            )
+            assert r_up.status_code in (200, 422)
+        r_up6 = rl_client.post(
+            f"/api/payments/p2p/intent/{rl_it['intent_id']}/receipt",
+            data={"file": (io.BytesIO(fake_png + b"6"), "r6.png")},
+            content_type="multipart/form-data",
+        )
+        assert r_up6.status_code == 429
+
+    # H3: Server-side plan entitlement checks (Starter vs Pro vs Business)
+    assert free_client.post("/api/ingest-url", json={"url": "https://docs.google.com/spreadsheets/d/abc"}).status_code == 403
+    assert free_client.post("/api/ingest-sql", json={"uri": "postgresql://u:p@db.example.com:5432/db", "query": "SELECT 1"}).status_code == 403
+    assert free_client.post("/api/reports/rep_x/schedule", json={"cadence": "daily"}).status_code == 403
+    assert free_client.post("/api/telegram/dispatch", json={"session_id": "s1"}).status_code == 403
+    growth_store.upsert_subscription(free_email, plan="pro", status="active", period_days=30)
+    assert free_client.post("/api/ingest-url", json={"url": ""}).status_code == 400  # passed entitlement gate
+    assert free_client.post("/api/ingest-sql", json={"uri": "postgresql://u:p@db.example.com:5432/db", "query": "SELECT 1"}).status_code == 403
+    growth_store.upsert_subscription(free_email, plan="business", status="active", period_days=30)
+    assert free_client.post("/api/ingest-sql", json={"uri": "postgresql://u:p@db.example.com:5432/db", "query": "DROP TABLE x"}).status_code == 400  # passed Business gate
+
+    # H4: Humo webhook rejects plaintext X-P2P-Webhook-Secret & stale X-P2P-Timestamp, accepts fresh timestamped HMAC
+    wh_body = json.dumps({"text": f"🎉 To'ldirish\n➕ 1.000,00 UZS\n📍 SEC {uuid.uuid4().hex[:6]}\n💳 HUMOCARD *{cfg['card_last4']}\n🕓 12:00 23.12.2026"}).encode("utf-8")
+    assert client.post("/api/payments/p2p/humo-webhook", data=wh_body, content_type="application/json", headers={"X-P2P-Webhook-Secret": cfg["webhook_secret"]}).status_code == 401
+    old_ts = str(int(time.time()) - 900)
+    old_sig = hmac.new(cfg["webhook_secret"].encode(), f"{old_ts}.".encode() + wh_body, hashlib.sha256).hexdigest()
+    assert client.post("/api/payments/p2p/humo-webhook", data=wh_body, content_type="application/json", headers={"X-P2P-Timestamp": old_ts, "X-P2P-Signature": f"sha256={old_sig}"}).status_code == 401
+    fresh_ts = str(int(time.time()))
+    fresh_sig = hmac.new(cfg["webhook_secret"].encode(), f"{fresh_ts}.".encode() + wh_body, hashlib.sha256).hexdigest()
+    assert client.post("/api/payments/p2p/humo-webhook", data=wh_body, content_type="application/json", headers={"X-P2P-Timestamp": fresh_ts, "X-P2P-Signature": f"sha256={fresh_sig}"}).status_code == 200
+
+    # M3: Cross-origin CSRF rejected on cookie-auth admin endpoint + HSTS emitted on HTTPS + stacked renewal proration
+    csrf_res = free_client.post("/api/admin/payments", json={}, headers={"Origin": "https://evil.example"})
+    assert csrf_res.status_code == 403 and "csrf" in csrf_res.get_json()["error"].lower()
+    https_res = client.get("/", headers={"X-Forwarded-Proto": "https"})
+    assert "max-age=31536000" in https_res.headers.get("Strict-Transport-Security", "")
+    stacked_sub = {"plan": "pro", "status": "active", "billing_cycle": "monthly", "days_left": 60.0}
+    upg_q = compute_upgrade_quote(stacked_sub, "business", "monthly")
+    assert upg_q["credit_usd"] > 30.0  # preserves stacked prepaid months instead of capping at 30d
+
+    print("[PASS] test_monetization_and_telegram_security_hardening (C1-C3, H1-H4, M3 CSRF/HSTS/proration)")
+
+
 if __name__ == "__main__":
     test_auth_flow()
     test_index_route()
@@ -2314,6 +2544,7 @@ if __name__ == "__main__":
     test_custom_error_pages_and_api_json_errors()
     test_p2p_humo_payments_and_gemini_ocr()
     test_plan_upgrade_proration_and_flow()
+    test_monetization_and_telegram_security_hardening()
     test_api_sample()
     test_api_upload_csv()
     test_session_persistence()
